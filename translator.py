@@ -431,7 +431,6 @@ class PromptTranslator:
             start = self.models.index(start_model)
         else:
             start = self.next_index % len(self.models)
-            self.next_index = (start + 1) % len(self.models)
         reason = "翻译失败"
         for offset in range(len(self.models)):
             name, base_url, api_key, model = self.connections[(start + offset) % len(self.models)]

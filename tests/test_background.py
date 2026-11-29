@@ -43,6 +43,14 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
                         "base_url": "https://image.novelai.net",
                         "api_key": "example-native-key",
                         "request_mode": "native",
+                        "supports_precise_reference": True,
+                    },
+                    {
+                        "id": "official-ordinary",
+                        "base_url": "https://image.novelai.net",
+                        "api_key": "example-key",
+                        "request_mode": "native",
+                        "supports_precise_reference": False,
                     },
                 ],
             }
@@ -59,6 +67,11 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             [
                 {"id": "relay", "request_mode": "openai", "supports_precise_reference": False},
                 {"id": "novelai", "request_mode": "native", "supports_precise_reference": True},
+                {
+                    "id": "official-ordinary",
+                    "request_mode": "native",
+                    "supports_precise_reference": False,
+                },
             ],
         )
         self.assertNotIn("request_mode", options)

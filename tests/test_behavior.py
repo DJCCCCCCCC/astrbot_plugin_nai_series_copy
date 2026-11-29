@@ -418,7 +418,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                         "base_url": "https://image.novelai.net/v1",
                         "api_key": "native-key",
                         "request_mode": "native",
-                        "supports_precise_reference": False,
+                        "supports_precise_reference": True,
                     },
                 ],
             )

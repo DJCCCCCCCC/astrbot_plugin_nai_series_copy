@@ -45,14 +45,17 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.body = json.dumps({"data": [{"b64_json": B64}]}).encode()
         self.content_type = "application/json"
         self.status = 200
+        self.model_status = {}
         self.download_status = 200
         self.downloads = []
 
         async def generate(request):
-            self.requests.append((request.path, await request.json(), dict(request.headers)))
+            payload = await request.json()
+            self.requests.append((request.path, payload, dict(request.headers)))
+            status = self.model_status.get(payload.get("model"), self.status)
             if self.content_type == "text/event-stream":
                 response = web.StreamResponse(
-                    status=self.status, headers={"Content-Type": self.content_type}
+                    status=status, headers={"Content-Type": self.content_type}
                 )
                 await response.prepare(request)
                 for offset in range(0, len(self.body), 17):
@@ -60,7 +63,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                 await response.write_eof()
                 return response
-            return web.Response(body=self.body, status=self.status, content_type=self.content_type)
+            return web.Response(body=self.body, status=status, content_type=self.content_type)
 
         async def image(request):
             self.downloads.append(request.path)
@@ -323,7 +326,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 await router.generate(REQUEST)
             second.generate.assert_not_awaited()
 
-    async def test_router_rotation_and_safe_fallback(self):
+    async def test_router_retries_the_preferred_site_on_each_new_request(self):
         first = SimpleNamespace(
             name="primary", request_mode="openai", generate=AsyncMock(return_value=["a"])
         )
@@ -333,10 +336,12 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         router = ProviderRouter({})
         router.providers = [first, second]
         self.assertEqual((await router.generate(REQUEST))[1], "primary")
-        self.assertEqual((await router.generate(REQUEST))[1], "secondary")
+        self.assertEqual((await router.generate(REQUEST))[1], "primary")
         first.generate.side_effect = GenerationError("unauthorized", status=401)
         self.assertEqual((await router.generate(REQUEST))[1], "secondary")
-        router.next_index = 0
+        first.generate.reset_mock()
+        self.assertEqual((await router.generate(REQUEST))[1], "secondary")
+        first.generate.assert_awaited_once()
         first.generate.side_effect = GenerationError("server error", status=500)
         second.generate.reset_mock()
         with self.assertRaises(GenerationError):
@@ -351,7 +356,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 openai_response_objects(body)
 
     @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
-    async def test_translation_models_rotate(self):
+    async def test_translation_always_restarts_from_the_configured_model(self):
         from astrbot_plugin_nai_series.translator import PromptTranslator
 
         self.set_json(chat("cat"))
@@ -365,7 +370,34 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         )
         await translator.translate("猫")
         await translator.translate("猫")
-        self.assertEqual([req[1]["model"] for req in self.requests], ["first", "second"])
+        self.model_status["first"] = 503
+        await translator.translate("猫")
+        await translator.translate("猫")
+        self.model_status["first"] = 200
+        await translator.translate("猫")
+        self.assertEqual(
+            [req[1]["model"] for req in self.requests],
+            ["first", "first", "first", "second", "first", "second", "first"],
+        )
+
+        self.set_json(chat("ERROR: rejected"))
+        before = len(self.requests)
+        with self.assertRaisesRegex(ValueError, "翻译模型返回错误"):
+            await translator.translate("猫")
+        self.assertEqual([req[1]["model"] for req in self.requests[before:]], ["first"])
+        self.assertEqual(translator.next_index, 0)
+
+        self.set_json(chat("cat"))
+        translator.next_index = 1
+        self.model_status["second"] = 503
+        before = len(self.requests)
+        await translator.translate("猫")
+        await translator.translate("猫")
+        self.assertEqual(
+            [req[1]["model"] for req in self.requests[before:]],
+            ["second", "first", "second", "first"],
+        )
+        self.assertEqual(translator.next_index, 1)
 
     @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
     async def test_vision_translation_includes_image_and_user_changes(self):
@@ -456,7 +488,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             await translator.translate("cat", image=PNG, avatars=(PNG,), scene_reference=True)
 
     @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
-    async def test_selected_translator_does_not_change_global_rotation(self):
+    async def test_selected_translator_does_not_change_global_current_model(self):
         from astrbot_plugin_nai_series.translator import PromptTranslator
 
         self.set_json(chat("cat"))
@@ -470,7 +502,13 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         )
         await translator.translate("猫", start_model="second")
         await translator.translate("猫")
-        self.assertEqual([req[1]["model"] for req in self.requests], ["second", "first"])
+        self.model_status["first"] = 503
+        await translator.translate("猫", start_model="first")
+        self.assertEqual(
+            [req[1]["model"] for req in self.requests],
+            ["second", "first", "first", "second"],
+        )
+        self.assertEqual(translator.next_index, 0)
 
     @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
     async def test_translation_connection_fallback_uses_its_own_credentials(self):

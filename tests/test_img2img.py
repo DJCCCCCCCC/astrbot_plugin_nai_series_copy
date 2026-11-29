@@ -12,6 +12,7 @@ from astrbot_plugin_nai_series.providers import (
     GeneratedImage,
     OfficialNovelAIProvider,
     OpenAIImagesProvider,
+    ProviderRouter,
 )
 from astrbot_plugin_nai_series.references import (
     collect_images,
@@ -678,7 +679,6 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
             (self.plugin.cmd_nai5, "cat --ref-strength 2", "指定精准参考类型"),
             (self.plugin.cmd_nai5, "cat --ref costume --img2img", "不能与 --img2img"),
             (self.plugin.cmd_nai5, "cat --ref costume --ref-strength 6", "0–5"),
-            (self.plugin.cmd_nai5, "cat --ref style --route secondary", "精准参考"),
             (self.plugin.cmd_nai5, "cat --ref style --生站 secondary", "精准参考"),
         ):
             with self.subTest(text=text):
@@ -690,6 +690,50 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("附图", str(result))
         self.assertEqual(self.plugin.store.jobs(), [])
         self.plugin.router.generate.assert_not_awaited()
+
+    async def test_chat_routes_reference_flags_to_capable_sites(self):
+        self.plugin.router = ProviderRouter(
+            {
+                "image_endpoints": [
+                    {
+                        "id": name,
+                        "request_mode": mode,
+                        "supports_precise_reference": enabled,
+                        "base_url": "https://local.example",
+                        "api_key": "test",
+                    }
+                    for name, mode, enabled in (
+                        ("ordinary", "openai", False),
+                        ("disabled", "native", False),
+                        ("precise", "native", True),
+                    )
+                ]
+            }
+        )
+        for provider in self.plugin.router.providers:
+            provider.generate = AsyncMock(return_value=[GeneratedImage(png())])
+        self.plugin.translator.enabled = True
+        self.plugin.translator.translate = AsyncMock(return_value="cat")
+        for flags, site, precise_type in (
+            ("--ref 风格", "precise", "style"),
+            ("--角色 1 --route ordinary", "precise", "character"),
+            ("--服装 1 --route disabled", "precise", "costume"),
+            ("--参考 1", "ordinary", ""),
+        ):
+            with self.subTest(flags=flags):
+                event = message_event([image_segment()])
+                replies = [item async for item in self.plugin.cmd_nai5(event, f"猫 {flags}")]
+                self.assertIn("已提交", str(replies))
+                await self.finish()
+                for provider in self.plugin.router.providers:
+                    if provider.name == site:
+                        provider.generate.assert_awaited_once()
+                        request = provider.generate.await_args.args[0]
+                        self.assertEqual(request.precise_reference_type, precise_type)
+                        self.assertEqual(bool(request.precise_reference_image), bool(precise_type))
+                    else:
+                        provider.generate.assert_not_awaited()
+                    provider.generate.reset_mock()
 
     async def test_chat_precise_reference_respects_site_capability_and_model(self):
         self.plugin.router.precise_reference_routes = []

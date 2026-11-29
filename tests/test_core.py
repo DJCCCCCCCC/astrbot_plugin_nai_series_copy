@@ -269,6 +269,26 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         with Image.open(io.BytesIO(data)) as image:
             self.assertEqual(image.size, (1024, 1024))
 
+    async def test_native_site_accepts_full_generation_url(self):
+        router = ProviderRouter(
+            {
+                "image_endpoints": [
+                    {
+                        "id": "root-native",
+                        "base_url": f"http://127.0.0.1:{self.port}/ai/generate-image",
+                        "api_key": "test",
+                        "request_mode": "native",
+                    }
+                ]
+            }
+        )
+        request = GenerationRequest("nai-diffusion-5-full", "cat", "")
+        images, site_id = await router.generate(request, site_id="root-native")
+        self.assertEqual((images[0].data, site_id), (PNG, "root-native"))
+        path, payload = self.requests[-1]
+        self.assertEqual(path, "/ai/generate-image")
+        self.assertEqual(payload["parameters"]["params_version"], 4)
+
     def test_official_json_and_final_sse(self):
         provider = OfficialNovelAIProvider("native", "https://image.novelai.net", "test")
         encoded = base64.b64encode(PNG).decode()
@@ -412,7 +432,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
             await relay.generate(request)
         self.assertEqual(len(self.requests), count)
 
-    async def test_precise_routing_filters_unsupported_and_preserves_rotation(self):
+    async def test_precise_routing_restarts_from_first_supported_site(self):
         request = GenerationRequest(
             "nai-diffusion-5-full",
             "cat",
@@ -443,18 +463,123 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         router.providers = [unsupported, first, second]
         self.assertEqual(router.precise_reference_routes, ["secondary", "third"])
         self.assertEqual((await router.generate(request))[1], "secondary")
-        self.assertEqual((await router.generate(request))[1], "third")
+        self.assertEqual((await router.generate(request))[1], "secondary")
         self.assertEqual((await router.generate(ordinary))[1], "primary")
+        self.assertEqual((await router.generate(request, start_route="primary"))[1], "secondary")
         with self.assertRaisesRegex(GenerationError, "不支持精准参考"):
-            await router.generate(request, start_route="primary")
+            await router.generate(request, site_id="primary")
         self.assertEqual(unsupported.generate.await_count, 1)
         first.generate.side_effect = GenerationError("unavailable", status=401)
+        self.assertEqual((await router.generate(request))[1], "third")
+        first.generate.side_effect = None
+        self.assertEqual((await router.generate(request))[1], "secondary")
+        self.assertEqual((await router.generate(ordinary))[1], "primary")
+        first.generate.side_effect = GenerationError("unavailable", status=401)
         self.assertEqual((await router.generate(request, start_route="secondary"))[1], "third")
+        with self.assertRaises(GenerationError):
+            await router.generate(request, site_id="secondary")
+        first.generate.side_effect = None
+        self.assertEqual((await router.generate(request))[1], "secondary")
         second.generate.reset_mock()
         first.generate.side_effect = GenerationError("uncertain timeout")
         with self.assertRaises(GenerationError):
             await router.generate(request, start_route="secondary")
         second.generate.assert_not_awaited()
+
+    async def test_image_routing_restarts_and_fails_over_only_on_definite_rejection(self):
+        request = GenerationRequest("nai-diffusion-5-full", "cat", "")
+        for status in (401, 403, 404):
+            with self.subTest(status=status):
+                first = SimpleNamespace(
+                    name="primary",
+                    request_mode="openai",
+                    supports_precise_reference=False,
+                    generate=AsyncMock(return_value=["first"]),
+                )
+                second = SimpleNamespace(
+                    name="secondary",
+                    request_mode="native",
+                    supports_precise_reference=True,
+                    generate=AsyncMock(return_value=["second"]),
+                )
+                router = ProviderRouter({})
+                router.providers = [first, second]
+                self.assertEqual((await router.generate(request))[1], "primary")
+                self.assertEqual((await router.generate(request))[1], "primary")
+                second.generate.assert_not_awaited()
+                first.generate.side_effect = GenerationError("definitely rejected", status=status)
+                self.assertEqual((await router.generate(request))[1], "secondary")
+                first.generate.side_effect = None
+                self.assertEqual((await router.generate(request))[1], "primary")
+                self.assertEqual(first.generate.await_count, 4)
+                self.assertEqual(second.generate.await_count, 1)
+
+        for status in (None, 500, 502, 503):
+            with self.subTest(uncertain=status):
+                first = SimpleNamespace(
+                    name="primary",
+                    request_mode="openai",
+                    supports_precise_reference=False,
+                    generate=AsyncMock(side_effect=GenerationError("uncertain", status=status)),
+                )
+                second = SimpleNamespace(
+                    name="secondary",
+                    request_mode="native",
+                    supports_precise_reference=True,
+                    generate=AsyncMock(return_value=["second"]),
+                )
+                router = ProviderRouter({})
+                router.providers = [first, second]
+                with self.assertRaises(GenerationError):
+                    await router.generate(request)
+                second.generate.assert_not_awaited()
+                first.generate.side_effect = None
+                first.generate.return_value = ["first"]
+                self.assertEqual((await router.generate(request))[1], "primary")
+
+    async def test_explicit_site_and_legacy_route_do_not_change_automatic_site(self):
+        request = GenerationRequest("nai-diffusion-5-full", "cat", "")
+        first = SimpleNamespace(
+            name="primary",
+            request_mode="openai",
+            supports_precise_reference=False,
+            generate=AsyncMock(return_value=["first"]),
+        )
+        second = SimpleNamespace(
+            name="secondary",
+            request_mode="native",
+            supports_precise_reference=True,
+            generate=AsyncMock(return_value=["second"]),
+        )
+        third = SimpleNamespace(
+            name="third",
+            request_mode="native",
+            supports_precise_reference=True,
+            generate=AsyncMock(return_value=["third"]),
+        )
+        router = ProviderRouter({})
+        router.providers = [first, second, third]
+        self.assertEqual((await router.generate(request))[1], "primary")
+        self.assertEqual((await router.generate(request, site_id="secondary"))[1], "secondary")
+        self.assertEqual((await router.generate(request))[1], "primary")
+        first.generate.reset_mock()
+        second.generate.side_effect = GenerationError("rejected", status=403)
+        with self.assertRaises(GenerationError):
+            await router.generate(request, site_id="secondary")
+        first.generate.assert_not_awaited()
+        third.generate.assert_not_awaited()
+        self.assertEqual((await router.generate(request))[1], "primary")
+        self.assertEqual((await router.generate(request, start_route="secondary"))[1], "third")
+        self.assertEqual((await router.generate(request))[1], "primary")
+        second.generate.side_effect = None
+        second.generate.return_value = ["second"]
+        self.assertEqual((await router.generate(request, start_route="secondary"))[1], "secondary")
+        self.assertEqual((await router.generate(request))[1], "primary")
+        router.next_index = 1
+        second.generate.side_effect = GenerationError("rejected", status=403)
+        self.assertEqual((await router.generate(request))[1], "third")
+        second.generate.side_effect = None
+        self.assertEqual((await router.generate(request))[1], "secondary")
 
     async def test_native_relay_uses_original_nai_payload_with_precise_reference(self):
         encoded = base64.b64encode(PNG).decode()

@@ -586,7 +586,6 @@ class ProviderRouter:
         timeout = int(config.get("request_timeout", 300))
         self.providers: list[OpenAIImagesProvider | OfficialNovelAIProvider] = []
         self.next_index = 0
-        self.next_precise_index = 0
         entries = config.get("image_endpoints", [])
         self.migrated_endpoints: list[dict[str, Any]] = []
         if not entries:
@@ -633,20 +632,23 @@ class ProviderRouter:
             mode = entry.get("request_mode", "openai")
             if official and entries is self.migrated_endpoints:
                 entry["request_mode"] = mode = "native"
+                # Legacy official routes had precise reference enabled automatically.
+                entry["supports_precise_reference"] = True
             if mode == "native":
-                base = (
-                    f"{parsed.scheme}://{parsed.netloc}"
-                    if official
-                    else f"{url.rstrip('/').removesuffix('/v1')}/v1"
-                )
+                base = url.rstrip("/")
+                if official:
+                    base = f"{parsed.scheme}://{parsed.netloc}"
+                elif base.endswith("/ai/generate-image"):
+                    base = base.removesuffix("/ai/generate-image")
+                else:
+                    base = f"{base.removesuffix('/v1')}/v1"
                 self.providers.append(
                     OfficialNovelAIProvider(
                         name,
                         base,
                         api_key,
                         timeout,
-                        supports_precise_reference=official
-                        or bool(entry.get("supports_precise_reference", False)),
+                        supports_precise_reference=entry.get("supports_precise_reference") is True,
                     )
                 )
             elif mode == "openai":
@@ -669,29 +671,25 @@ class ProviderRouter:
             raise GenerationError("没有配置可用的 NAI 图片连接")
         errors: list[str] = []
         selected = site_id or start_route
-        if selected and not any(p.name == selected for p in self.providers):
-            raise GenerationError("指定的生图线路不可用")
         precise = bool(request.precise_reference_type)
-        providers = (
-            [p for p in self.providers if p.supports_precise_reference]
-            if precise
-            else self.providers
-        )
+        providers = self.providers
         if selected:
             names = [p.name for p in providers]
             if selected not in names:
-                raise GenerationError("指定的生图线路不支持精准参考, 未提交生图")
+                raise GenerationError("指定的生图线路不可用")
             start = names.index(selected)
-        elif not providers:
-            raise GenerationError("没有启用精准参考的生图线路, 未提交生图")
-        elif precise:
-            start = self.next_precise_index % len(providers)
-            self.next_precise_index = (start + 1) % len(providers)
         else:
-            start = self.next_index % len(providers)
-            self.next_index = (start + 1) % len(providers)
-        for offset in range(1 if site_id else len(providers)):
-            provider = providers[(start + offset) % len(providers)]
+            start = 0 if precise else self.next_index % len(providers)
+        candidates = [providers[start]] if site_id else providers[start:] + providers[:start]
+        if precise:
+            candidates = [
+                provider for provider in candidates if provider.supports_precise_reference
+            ]
+            if not candidates:
+                if site_id:
+                    raise GenerationError("指定的生图线路不支持精准参考, 未提交生图")
+                raise GenerationError("没有启用精准参考的生图线路, 未提交生图")
+        for provider in candidates:
             try:
                 outgoing = replace(request, request_mode=provider.request_mode)
                 return await provider.generate(outgoing), provider.name

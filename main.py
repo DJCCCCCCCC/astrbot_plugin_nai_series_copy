@@ -324,24 +324,27 @@ class NaiSeriesPlugin(Star):
             )
         return preset.id
 
-    def _check_image_route(self, route: str, *, precise: bool = False):
+    def _check_image_route(self, site_id: str, *, start_route: str = "", precise: bool = False):
         """Validate a selected image site and its precise reference capability.
 
         Args:
-            route: An optional site ID selected by the user.
+            site_id: A site explicitly pinned for this request.
+            start_route: An optional starting point for automatic routing.
             precise: Whether the request uses precise reference.
 
         Raises:
             ValueError: The selected site is unavailable or lacks the required capability.
         """
+        site_id = site_id.strip().lower()
+        route = site_id or start_route.strip().lower()
         if route:
             names = [provider.name for provider in self.router.providers]
             if route not in names:
                 raise ValueError("生图站 ID 未配置，可用线路: " + (", ".join(names) or "无"))
         if precise:
             supported = self.router.precise_reference_routes
-            if route and route not in supported:
-                raise ValueError(f"生图站 {route} 未启用精准参考")
+            if site_id and site_id not in supported:
+                raise ValueError(f"生图站 {site_id} 未启用精准参考")
             if not supported:
                 raise ValueError("没有启用精准参考的 NovelAI 原生生图站")
 
@@ -405,7 +408,7 @@ class NaiSeriesPlugin(Star):
                 {**flags, "precise_reference_id": "0" * 64},
             )
             self._check_image_route(
-                str(flags.get("生站", flags.get("route", ""))).strip().lower(), precise=True
+                flags.get("生站", ""), start_route=flags.get("route", ""), precise=True
             )
             try:
                 async with asyncio.timeout(30):
@@ -513,7 +516,7 @@ class NaiSeriesPlugin(Star):
         )
         if precise:
             self._check_image_route(
-                str(result.get("生站", result.get("route", ""))).strip().lower(), precise=True
+                result.get("生站", ""), start_route=result.get("route", ""), precise=True
             )
         try:
             async with asyncio.timeout(30):
@@ -581,7 +584,9 @@ class NaiSeriesPlugin(Star):
         )
         route = str(flags.get("route", "")).strip().lower()
         site_id = str(flags.get("生站", "")).strip().lower()
-        self._check_image_route(site_id or route, precise=bool(draft.precise_reference_type))
+        self._check_image_route(
+            site_id, start_route=route, precise=bool(draft.precise_reference_type)
+        )
         name_getter = getattr(event, "get_sender_name", None)
         if callable(name_getter):
             nickname = str(name_getter() or "").strip()
@@ -1635,7 +1640,7 @@ class NaiSeriesPlugin(Star):
         settings = self.store.get("routing_preferences", {})
         settings["translator"] = value
         self.store.put("routing_preferences", settings)
-        yield event.plain_result(f"下一次翻译将从 {value} 开始轮换")
+        yield event.plain_result(f"后续翻译将优先使用 {value}，请求失败时切换")
 
     @filter.command("nai线路")
     async def cmd_route(self, event: AstrMessageEvent, value: GreedyStr = GreedyStr):
@@ -1652,7 +1657,7 @@ class NaiSeriesPlugin(Star):
         settings = self.store.get("routing_preferences", {})
         settings["image"] = value
         self.store.put("routing_preferences", settings)
-        yield event.plain_result(f"下一次生图将从 {value} 开始轮换")
+        yield event.plain_result(f"后续普通生图将优先使用 {value}，明确未受理时切换")
 
     @filter.command("nai排行")
     async def cmd_ranking(self, event: AstrMessageEvent, period: str = "总"):
@@ -1813,7 +1818,7 @@ class NaiSeriesPlugin(Star):
     async def cmd_help(self, event: AstrMessageEvent):
         yield event.plain_result(
             "图生图: 附图或引用图片 + /nai图生图 描述 --model nai5\n"
-            "精准参考（需配置支持精准参考的 NovelAI 原生生图站）\n"
+            "--ref、--角色、--服装 自动选择开启「支持精准参考」的原生生图站。\n"
             "附图或引用图片后发送 /nai5 描述 --ref 角色＋风格\n"
             "双图参考可发 /nai5 描述 --参考 1 --角色 2，也可用 --服装 2。图片按附图在前、引用图在后的顺序编号。\n"
             "参考类型有角色、风格、角色＋风格。NAI 5 还支持服装。\n"
@@ -1822,7 +1827,7 @@ class NaiSeriesPlugin(Star):
             "--strength 0.6 --noise 0.1; 多图用 --image 1 选择; --img2img 可强制要求参考图\n"
             "步数支持 1-28; /nai重绘 沿用上次参考图重新生成\n"
             "/nai排行 日|周|总: 查看生图排行榜，默认总榜\n"
-            "单次锁定生图站: /nai5 描述 --生站 站点ID。失败时不会切站，省略则轮换。\n"
+            "单次锁定生图站: /nai5 描述 --生站 站点ID。省略时每次从首选站开始，明确未受理才切换。\n"
             "Nai系列生图\n/nai4 描述 或 /nai5 描述\n批量: /3nai4 描述 或 /3nai5 描述\n选项放描述后: --count 3 --preset 名称 --raw --size 832x1216 --steps 23 --scale 5 --model 完整模型名\n/预设 nai4|nai5 名称 (none 关闭预设)\n/nai预设 [nai4|nai5] [页码]: 查看图册, 不产生生图费用\n/nai预设展示 [nai4|nai5] 名称 + 附图/引用图: 设置展示图(管理员)\n/nai预设试画 [nai4|nai5] 名称: 生成并保存样图(付费, 管理员)\n/nai模型 完整名 + /nai生图 描述\n/nai状态 /nai重绘 /nai任务\n/nai取消 [任务编号]: 取消自己当前会话的任务\n/nai取图 任务编号: 重新发送已保存图片, 不重新生图\n设置按当前用户和会话分别保存, 两模型预设互不影响."
         )
 
