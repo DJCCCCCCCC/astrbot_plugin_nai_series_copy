@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 import aiohttp
 from PIL import Image as PILImage
 
-from .models import GenerationRequest, normalize_model
+from .models import GenerationRequest, model_family, normalize_model
 
 
 class GenerationError(RuntimeError):
@@ -585,6 +585,7 @@ class ProviderRouter:
     def __init__(self, config: dict[str, Any]):
         timeout = int(config.get("request_timeout", 300))
         self.providers: list[OpenAIImagesProvider | OfficialNovelAIProvider] = []
+        self.model_overrides: dict[str, str] = {}
         self.next_index = 0
         entries = config.get("image_endpoints", [])
         self.migrated_endpoints: list[dict[str, Any]] = []
@@ -659,6 +660,9 @@ class ProviderRouter:
                 )
             else:
                 raise ValueError(f"生图站 {name} 的请求模式无效")
+            custom_model = str(entry.get("model") or "").strip()
+            if custom_model:
+                self.model_overrides[name] = custom_model
 
     @property
     def precise_reference_routes(self) -> list[str]:
@@ -690,8 +694,33 @@ class ProviderRouter:
                     raise GenerationError("指定的生图线路不支持精准参考, 未提交生图")
                 raise GenerationError("没有启用精准参考的生图线路, 未提交生图")
         for provider in candidates:
+            model = self.model_overrides.get(provider.name, request.model)
             try:
-                outgoing = replace(request, request_mode=provider.request_mode)
+                outgoing = replace(request, model=model, request_mode=provider.request_mode)
+            except ValueError as exc:
+                message = f"生图站 {provider.name} 的模型无法处理本次请求：{exc}"
+                if site_id:
+                    raise GenerationError(message) from exc
+                errors.append(message)
+                continue
+            if (
+                precise
+                and outgoing.precise_reference_image
+                and model_family(model) != model_family(request.model)
+            ):
+                # Reference image geometry depends on the resolved model family.
+                from .references import normalize_image
+
+                reference = await asyncio.to_thread(
+                    normalize_image,
+                    base64.b64decode(outgoing.precise_reference_image, validate=True),
+                    precise=True,
+                    reference_model=model,
+                )
+                outgoing = replace(
+                    outgoing, precise_reference_image=base64.b64encode(reference).decode("ascii")
+                )
+            try:
                 return await provider.generate(outgoing), provider.name
             except GenerationError as exc:
                 errors.append(exc.message)

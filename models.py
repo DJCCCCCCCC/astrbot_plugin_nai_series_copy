@@ -60,6 +60,8 @@ def reference_types(model: str) -> tuple[str, ...]:
         Supported reference types, or an empty tuple for an unsupported model.
     """
     normalized = normalize_model(model)
+    if normalized == "nai-diffusion-5-full-cr":
+        return ("character",)
     if normalized in {"nai-diffusion-5-full", "nai-diffusion-5-curated"}:
         return ("costume", "character", "style", "character&style")
     if normalized in {"nai-diffusion-4-5-full", "nai-diffusion-4-5-curated"}:

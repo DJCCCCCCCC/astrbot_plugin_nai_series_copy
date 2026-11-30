@@ -20,6 +20,10 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg>
         <span>预设库</span>
       </button>
+      <button type="button" role="tab" id="tab-apng" aria-label="APNG 伪装" aria-controls="panel-apng" aria-selected="false" tabindex="-1">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="14" height="13" rx="2"/><path d="M7 21h12a2 2 0 0 0 2-2V8m-18 5 4-4 4 4 2-2 4 4"/></svg>
+        <span>APNG<span class="apng-tab-label">伪装</span></span>
+      </button>
     </nav>
     <section id="panel-canvas" role="tabpanel" aria-labelledby="tab-canvas" tabindex="0">
     <header><h1>生图画布</h1><p>描述画面，选择模型与尺寸，生成结果会显示在预览区。</p></header>
@@ -128,6 +132,29 @@
       <p id="preset-feedback" class="panel-status" role="status"></p>
       <div class="library-grid" data-results></div>
       <p class="panel-status" data-library-status role="status"></p>
+    </section>
+    <section id="panel-apng" role="tabpanel" aria-labelledby="tab-apng" tabindex="0" hidden>
+      <header>
+        <h2>APNG 伪装</h2>
+        <p>生图指令带上 <code>--伪装</code> 时，插件会使用这里的封面，并以 APNG 文件发送。</p>
+        <p>在聊天中引用 APNG 文件并发送 <code>--还原</code>，可提取原画面。</p>
+      </header>
+      <div class="workspace">
+        <form id="apng-cover-form">
+          <label for="apng-cover-file">封面图片</label>
+          <input id="apng-cover-file" type="file" accept="image/png,image/jpeg,image/webp" aria-describedby="apng-cover-hint" disabled>
+          <p id="apng-cover-hint" class="mode-note">支持 PNG、JPEG、WebP。</p>
+          <div class="library-actions">
+            <button type="submit" id="apng-cover-save" disabled>保存封面</button>
+            <button type="button" id="apng-cover-remove" disabled>移除封面</button>
+          </div>
+          <p id="apng-cover-status" class="panel-status" role="status"></p>
+        </form>
+        <section class="preview cover-preview" aria-labelledby="apng-cover-preview-title">
+          <h3 id="apng-cover-preview-title">封面预览</h3>
+          <p class="mode-note" id="apng-cover-empty">正在读取封面…</p>
+        </section>
+      </div>
     </section>
   </main>
   <dialog id="library-preview" aria-labelledby="library-preview-title">

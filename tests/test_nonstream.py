@@ -511,6 +511,65 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(translator.next_index, 0)
 
     @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
+    async def test_translation_prompts_are_selected_for_each_attempt(self):
+        from astrbot_plugin_nai_series.translator import PromptTranslator
+
+        self.set_json(chat("cat"))
+        translator = PromptTranslator(
+            {
+                "translator_base_url": self.base_url,
+                "translator_api_key": "primary-key",
+                "translator_model": "first",
+                "translator_model_prompt": "first rules",
+                "translator_models": [
+                    {"model": "second", "system_prompt": "second rules"},
+                    " legacy ",
+                    {"model": "blank", "system_prompt": " \n "},
+                ],
+                "translator_system_prompt": "global rules",
+                "translator_custom_prefix": "shared prefix",
+                "translator_connections": [
+                    {
+                        "name": "remote",
+                        "model": "first",
+                        "base_url": self.base_url,
+                        "api_key": "remote-key",
+                        "system_prompt": " remote rules ",
+                    },
+                ],
+            }
+        )
+        self.assertEqual(
+            translator.migrated_models[1],
+            {"__template_key": "model", "model": "legacy", "system_prompt": ""},
+        )
+        self.model_status.update({"first": 503, "second": 503, "legacy": 503})
+        await translator.translate("雨夜", image=PNG, scene_reference=True)
+        expected = [
+            ("first", "first rules"),
+            ("second", "second rules"),
+            ("legacy", "global rules"),
+            ("blank", "global rules"),
+        ]
+        self.assertEqual(
+            [
+                (data["model"], data["messages"][0]["content"].split("\n\n")[1])
+                for _, data, _ in self.requests
+            ],
+            expected,
+        )
+        for _, data, _ in self.requests:
+            system = data["messages"][0]["content"]
+            self.assertTrue(system.startswith("shared prefix\n\n"))
+            self.assertIn("SCENE REFERENCE", system)
+        self.model_status["first"] = 200
+        await translator.translate("猫", start_model="remote")
+        _, data, headers = self.requests[-1]
+        self.assertEqual(headers["Authorization"], "Bearer remote-key")
+        self.assertEqual(data["model"], "first")
+        self.assertEqual(data["messages"][0]["content"], "shared prefix\n\nremote rules")
+
+    @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
     async def test_translation_connection_fallback_uses_its_own_credentials(self):
         from astrbot_plugin_nai_series.translator import PromptTranslator
 

@@ -1,3 +1,5 @@
+import { loadApngCover } from './apng.js';
+
 const bridge = window.AstrBotPluginView;
 const tablist = document.querySelector('[role="tablist"]');
 const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
@@ -267,7 +269,9 @@ function selectTab(selected) {
     tab.tabIndex = active ? 0 : -1;
     const panel = document.getElementById(tab.getAttribute('aria-controls'));
     panel.hidden = !active;
-    if (active && tab.id !== 'tab-canvas') loadView(tab.id.slice(4), panel);
+    if (!active || tab.id === 'tab-canvas') continue;
+    if (tab.id === 'tab-apng') loadApngCover();
+    else loadView(tab.id.slice(4), panel);
   }
 }
 

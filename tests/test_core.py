@@ -250,6 +250,93 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
             ["/relay/v1/ai/generate-image", "/relay/v1/images/generations"],
         )
 
+    async def test_site_model_override_preserves_the_wire_model_id(self):
+        original = "nai-diffusion-5-full"
+        ordinary = GenerationRequest(original, "cat", "")
+        character = GenerationRequest(
+            original, "cat", "", precise_reference_type="character", precise_reference_image="image"
+        )
+        for mode, override, request, expected in (
+            ("openai", " Vendor/Model-A ", ordinary, "Vendor/Model-A"),
+            ("openai", "  ", ordinary, original),
+            ("native", "nai5", ordinary, "nai5"),
+            ("native", " nai-diffusion-5-full-cr ", character, "nai-diffusion-5-full-cr"),
+            ("native", "", character, original),
+        ):
+            with self.subTest(mode=mode, override=override):
+                router = ProviderRouter(
+                    {
+                        "image_endpoints": [
+                            {
+                                "id": "site",
+                                "base_url": f"http://127.0.0.1:{self.port}/relay",
+                                "api_key": "test",
+                                "request_mode": mode,
+                                "supports_precise_reference": True,
+                                "model": override,
+                            }
+                        ]
+                    }
+                )
+                await router.generate(request, site_id="site")
+                path, payload = self.requests[-1]
+                self.assertEqual(payload["model"], expected)
+                self.assertEqual(request.model, original)
+                if request.precise_reference_type:
+                    self.assertEqual(path, "/relay/v1/ai/generate-image")
+                    params = payload["parameters"]
+                    ref = params["director_reference_descriptions"][0]
+                    self.assertEqual(ref["caption"]["base_caption"], "character")
+                    self.assertEqual(params["director_reference_images"], ["image"])
+
+    async def test_precise_site_uses_compatible_model_and_reference_geometry(self):
+        router = ProviderRouter(
+            {
+                "image_endpoints": [
+                    {
+                        "id": name,
+                        "base_url": f"http://127.0.0.1:{self.port}/relay",
+                        "api_key": name,
+                        "request_mode": "native",
+                        "supports_precise_reference": True,
+                        "model": model,
+                    }
+                    for name, model in (("legacy", "nai-diffusion-4-5-full"), ("default", ""))
+                ]
+            }
+        )
+        request = GenerationRequest(
+            "nai-diffusion-5-full",
+            "cat",
+            "",
+            precise_reference_type="costume",
+            precise_reference_image="image",
+        )
+        with self.assertRaises(GenerationError):
+            await router.generate(request, site_id="legacy")
+        self.assertEqual(self.requests, [])
+        images, selected = await router.generate(request)
+        self.assertEqual((images[0].data, selected), (PNG, "default"))
+        self.assertEqual(self.native_auth, ["Bearer default"])
+        self.assertEqual(self.requests[0][1]["model"], request.model)
+
+        reference = base64.b64encode(PNG).decode("ascii")
+        character = GenerationRequest(
+            request.model,
+            "cat",
+            "",
+            precise_reference_type="character",
+            precise_reference_image=reference,
+        )
+        await router.generate(character, site_id="legacy")
+        path, payload = self.requests[-1]
+        self.assertEqual(path, "/relay/v1/ai/generate-image")
+        self.assertEqual(payload["model"], "nai-diffusion-4-5-full")
+        sent_image = base64.b64decode(payload["parameters"]["director_reference_images"][0])
+        with Image.open(io.BytesIO(sent_image)) as image:
+            self.assertEqual(image.size, (1472, 1472))
+        self.assertEqual(character.precise_reference_image, reference)
+
     def test_precise_reference_model_geometry(self):
         from astrbot_plugin_nai_series.references import normalize_image
 

@@ -8,6 +8,7 @@ import time
 import unittest
 from dataclasses import asdict
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -605,6 +606,87 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
                 replies = [item async for item in self.plugin.cmd_nai5(event, "狗 " + flags)]
                 self.assertIn(message, str(replies))
         self.plugin.router.generate.assert_awaited_once()
+
+    async def test_apng_cover_management_and_chat_delivery(self):
+        from astrbot.api.message_components import File
+        from PIL import Image
+
+        event = Event()
+        command = "一只猫 --伪装 --raw"
+        replies = [item async for item in self.plugin.cmd_nai5(event, command)]
+        self.assertIn("设置封面图", str(replies))
+        self.assertEqual(self.plugin.store.jobs(), [])
+        self.plugin.router.generate.assert_not_awaited()
+
+        request = SimpleNamespace(username="", method="GET", json=AsyncMock())
+        source = io.BytesIO()
+        Image.new("RGB", (64, 32), "blue").save(source, format="PNG")
+        with patch("astrbot_plugin_nai_series.main.web_request", request):
+            self.assertEqual((await self.plugin.apng_cover()).status_code, 401)
+            request.username = "alice"
+            self.assertEqual(json.loads((await self.plugin.apng_cover()).body)["cover"], "")
+            request.method = "POST"
+            request.json.return_value = {"image": "invalid base64"}
+            self.assertEqual((await self.plugin.apng_cover()).status_code, 400)
+            request.json.return_value = {"image": base64.b64encode(source.getvalue()).decode()}
+            saved = json.loads((await self.plugin.apng_cover()).body)
+            self.assertTrue(saved["cover"].startswith("data:image/png;base64,"))
+            request.method = "GET"
+            self.assertEqual(json.loads((await self.plugin.apng_cover()).body), saved)
+
+            replies = [item async for item in self.plugin.cmd_nai5(event, command)]
+            self.assertIn("已提交", str(replies))
+            request.method = "POST"
+            request.json.return_value = {"image": ""}
+            self.assertEqual(json.loads((await self.plugin.apng_cover()).body)["cover"], "")
+
+        await self.finish()
+        job = self.plugin.store.jobs()[0]
+        self.assertEqual(job["state"], "delivered")
+        self.plugin.router.generate.assert_awaited_once()
+        chain = self.plugin.context.send_message.await_args.args[1].chain
+        self.assertEqual(len(chain), 1)
+        self.assertIsInstance(chain[0], File)
+        with Image.open(chain[0].file) as packaged:
+            self.assertTrue(packaged.default_image)
+            self.assertEqual(packaged.convert("RGB").getpixel((32, 32)), (0, 0, 255))
+            packaged.seek(1)
+            self.assertEqual(packaged.convert("RGB").getpixel((32, 32)), (255, 165, 0))
+        self.assertEqual(self.plugin.store.image_path(job["id"]).read_bytes(), png())
+
+        fetched = [item async for item in self.plugin.cmd_retrieve(event, job["id"])]
+        self.assertIsInstance(fetched[0][0], File)
+        self.assertEqual(fetched[0][0].file, chain[0].file)
+
+    async def test_restore_apng_from_attached_and_quoted_files(self):
+        from astrbot.api.message_components import File, Image, Reply
+        from astrbot_plugin_nai_series.apng import encode_apng
+        from PIL import Image as PILImage
+
+        cover = io.BytesIO()
+        PILImage.new("RGB", (64, 64), "blue").save(cover, format="PNG")
+        path = Path(self.directory.name) / "preview.png"
+        path.write_bytes(encode_apng(png(), cover.getvalue()))
+        attachment = File(name="preview.png", file=str(path))
+        event = Event()
+        event.get_message_str = lambda: "--还原"
+        event.message_obj = SimpleNamespace(raw_message=None)
+        for chain, handler in (
+            ([attachment], lambda: self.plugin.cmd_nai5(event, "--还原")),
+            ([Reply(id="123", chain=[attachment])], lambda: self.plugin.cmd_restore_apng(event)),
+        ):
+            with self.subTest(chain=chain):
+                event.get_messages = lambda chain=chain: chain
+                replies = [item async for item in handler()]
+                self.assertEqual(len(replies), 1)
+                self.assertIsInstance(replies[0][0], Image, replies)
+                result = base64.b64decode(await replies[0][0].convert_to_base64())
+                with PILImage.open(io.BytesIO(result)) as picture:
+                    self.assertFalse(picture.is_animated)
+                    self.assertEqual(picture.convert("RGB").getpixel((32, 32)), (255, 165, 0))
+        self.assertTrue(event.call_llm)
+        self.assertEqual(self.plugin.store.jobs(), [])
+        self.plugin.router.generate.assert_not_awaited()
 
     async def test_ranking_periods_and_image_setting(self):
         event = Event()

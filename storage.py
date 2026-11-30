@@ -7,6 +7,8 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+APNG_COVER_KEY = "apng_cover"
+
 
 class Store:
     def __init__(self, root: Path):
@@ -126,6 +128,9 @@ class Store:
         folder.mkdir(exist_ok=True)
         return folder / (hashlib.sha256(task_id.encode()).hexdigest() + ".png")
 
+    def apng_path(self, task_id):
+        return self.image_path(task_id).with_suffix(".apng.png")
+
     def reference_path(self, reference_id):
         if not re.fullmatch(r"[a-f0-9]{64}", reference_id):
             raise ValueError("参考图编号无效")
@@ -148,6 +153,8 @@ class Store:
                 continue
             self.image_path(job["id"]).unlink(missing_ok=True)
             self.image_path(job["id"]).with_suffix(".tmp").unlink(missing_ok=True)
+            self.apng_path(job["id"]).unlink(missing_ok=True)
+            self.apng_path(job["id"]).with_suffix(".tmp").unlink(missing_ok=True)
             with self.connect() as db:
                 db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
                 db.execute(
@@ -162,13 +169,16 @@ class Store:
                     request.get("reference_id"),
                     request.get("precise_reference_id"),
                     job.get("vision_reference_id"),
+                    job.get("apng_cover_id"),
                 )
             )
             keep.update(job.get("avatar_reference_ids", ()))
         with self.connect() as db:
-            for (value,) in db.execute("SELECT value FROM state"):
+            for key, value in db.execute("SELECT key, value FROM state"):
                 state = json.loads(value)
-                if isinstance(state, dict):
+                if key == APNG_COVER_KEY and isinstance(state, str):
+                    keep.add(state)
+                elif isinstance(state, dict):
                     request = state.get("last_request") or {}
                     keep.update((request.get("reference_id"), request.get("precise_reference_id")))
         for path in (self.root / "references").glob("*.png"):

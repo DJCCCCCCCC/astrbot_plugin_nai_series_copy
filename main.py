@@ -13,7 +13,7 @@ from pathlib import Path
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import At, Image, Plain, Reply
+from astrbot.api.message_components import At, File, Image, Plain, Reply
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.web import error_response, json_response
 from astrbot.api.web import request as web_request
@@ -21,6 +21,7 @@ from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.core.platform.astrbot_message import MessageMember
 from astrbot.core.star.filter.command import GreedyStr
 
+from .apng import APNG_COVER_LIMIT, encode_apng, normalize_apng_cover, restore_apng
 from .background import ACTIVE, LABELS, BackgroundQueue
 from .commands import generation_args, resolve_size
 from .gallery import render_gallery, save_preview
@@ -41,11 +42,12 @@ from .references import (
     inspect_precise_reference,
     normalize_image,
     qq_avatar_prompt,
+    resolve_apng_attachment,
     resolve_image,
     resolve_qq_avatars,
     vision_reference_size,
 )
-from .storage import Store
+from .storage import APNG_COVER_KEY, Store
 from .tools import make_tools
 from .translator import PromptTranslator, split_avatar_prompt, split_translated_prompt
 
@@ -103,8 +105,17 @@ class NaiSeriesPlugin(Star):
             ["POST"],
             "Save preset",
         )
+        context.register_web_api(
+            "/astrbot_plugin_nai_series/apng/cover",
+            self.apng_cover,
+            ["GET", "POST"],
+            "Manage the APNG cover image",
+        )
         self._tool_names = []
         changed = False
+        if self.translator.migrated_models is not None:
+            config["translator_models"] = self.translator.migrated_models
+            changed = True
         if self.router.migrated_endpoints:
             config["image_endpoints"] = self.router.migrated_endpoints
             changed = True
@@ -587,6 +598,11 @@ class NaiSeriesPlugin(Star):
         self._check_image_route(
             site_id, start_route=route, precise=bool(draft.precise_reference_type)
         )
+        cover_id = ""
+        if flags.get("伪装"):
+            cover_id = self.store.get(APNG_COVER_KEY, "")
+            if not cover_id or not self.store.reference_path(cover_id).is_file():
+                raise ValueError("请先在工作区「APNG 伪装」中设置封面图")
         name_getter = getattr(event, "get_sender_name", None)
         if callable(name_getter):
             nickname = str(name_getter() or "").strip()
@@ -610,6 +626,7 @@ class NaiSeriesPlugin(Star):
                 "original_prompt": prompt,
                 "vision_reference_id": flags.get("vision_reference_id", ""),
                 "avatar_reference_ids": flags.get("avatar_reference_ids", ()),
+                "apng_cover_id": cover_id,
                 "artist": preset.artist_prompt if preset else "",
                 "raw": bool(snapshot or flags.get("raw")),
                 "silent": silent,
@@ -733,6 +750,46 @@ class NaiSeriesPlugin(Star):
         )
         if matched is False:
             raise RuntimeError("platform_unavailable")
+
+    async def apng_cover(self):
+        """Read or replace the global APNG cover from the authenticated dashboard."""
+        if not web_request.username:
+            return error_response("请先登录 AstrBot", status_code=401)
+
+        cover = b""
+        try:
+            if web_request.method == "POST":
+                data = await web_request.json(default={})
+                encoded = data.get("image") if isinstance(data, dict) else None
+                if not isinstance(encoded, str):
+                    return error_response("封面图数据无效", status_code=400)
+                if len(encoded) > (APNG_COVER_LIMIT + 2) // 3 * 4:
+                    return error_response("封面图不得超过 8 MiB", status_code=400)
+                cover_id = ""
+                if encoded:
+                    raw = await asyncio.to_thread(base64.b64decode, encoded, validate=True)
+                    cover = await asyncio.to_thread(normalize_apng_cover, raw)
+                    cover_id = self.store.save_reference(APNG_COVER_KEY, cover)
+                self.store.put(APNG_COVER_KEY, cover_id)
+            else:
+                cover_id = self.store.get(APNG_COVER_KEY, "")
+                if cover_id:
+                    path = self.store.reference_path(cover_id)
+                    if path.is_file():
+                        cover = await asyncio.to_thread(path.read_bytes)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        except OSError:
+            logger.exception("[NaiSeries] Failed to access the APNG cover")
+            return error_response("读取或保存封面失败", status_code=500)
+        return json_response(
+            {
+                "cover": "data:image/png;base64," + base64.b64encode(cover).decode("ascii")
+                if cover
+                else "",
+                "max_bytes": APNG_COVER_LIMIT,
+            }
+        )
 
     async def library(self):
         """Return dashboard library data without provider credentials."""
@@ -1350,8 +1407,23 @@ class NaiSeriesPlugin(Star):
                 queue.transition(job, "delivered")
                 return
             image = await asyncio.to_thread(self.store.image_path(job["id"]).read_bytes)
+            if cover_id := job.get("apng_cover_id"):
+                try:
+                    cover = await asyncio.to_thread(self.store.reference_path(cover_id).read_bytes)
+                    apng = await asyncio.to_thread(encode_apng, image, cover)
+                    path = self.store.apng_path(job["id"])
+                    temp = path.with_suffix(".tmp")
+                    await asyncio.to_thread(temp.write_bytes, apng)
+                    temp.chmod(0o600)
+                    temp.replace(path)
+                except ValueError as exc:
+                    raise GenerationError(f"APNG 伪装失败：{exc}") from exc
+                except OSError as exc:
+                    raise GenerationError("APNG 伪装失败，无法读取封面或保存文件") from exc
+                components = [File(name=f"nai-{job['id']}-apng.png", file=str(path))]
+            else:
+                components = [Image.fromBytes(image)]
             queue.transition(job, "sending")
-            components = [Image.fromBytes(image)]
             if job["request"].get("precise_reference_type"):
                 status = job.get("precise_reference_status", "unknown")
                 message = {
@@ -1406,6 +1478,22 @@ class NaiSeriesPlugin(Star):
         event.should_call_llm(True)
         try:
             prompt, flags = generation_args(text)
+            if flags.get("还原"):
+                if (
+                    prompt
+                    or flags.keys() - {"还原", "image"}
+                    or count_override is not None
+                    or img2img
+                ):
+                    raise ValueError("还原请单独使用 --还原，多张附件时可加 --image 序号")
+                try:
+                    async with asyncio.timeout(60):
+                        attachment = await resolve_apng_attachment(event, flags.get("image"))
+                        image = await asyncio.to_thread(restore_apng, attachment)
+                except TimeoutError:
+                    raise ValueError("读取 APNG 文件超时，请重新附上原文件") from None
+                yield event.chain_result([Image.fromBytes(image)])
+                return
             if img2img:
                 flags["img2img"] = True
             flagged_count = flags.pop("count", None)
@@ -1458,6 +1546,12 @@ class NaiSeriesPlugin(Star):
     @filter.command("nai5")
     async def cmd_nai5(self, event: AstrMessageEvent, prompt: GreedyStr = GreedyStr):
         async for item in self._run(event, "nai5", str(prompt or "")):
+            yield item
+
+    @filter.regex(r"^--还原(?:\s|$)")
+    async def cmd_restore_apng(self, event: AstrMessageEvent):
+        """Restore an attached or quoted APNG as a static image."""
+        async for item in self._run(event, "", event.get_message_str().strip()):
             yield item
 
     @filter.regex(r"^\d+nai[45](?:\s|$)")
@@ -1811,6 +1905,13 @@ class NaiSeriesPlugin(Star):
         if job["state"] in ACTIVE:
             yield event.plain_result("任务正在处理, 请稍后取图.")
             return
+        if job.get("apng_cover_id"):
+            path = self.store.apng_path(job["id"])
+            if not path.is_file():
+                yield event.plain_result("未找到该任务的 APNG 文件")
+                return
+            yield event.chain_result([File(name=f"nai-{job['id']}-apng.png", file=str(path))])
+            return
         data = await asyncio.to_thread(self.store.image_path(job["id"]).read_bytes)
         yield event.chain_result([Image.fromBytes(data)])
 
@@ -1826,6 +1927,8 @@ class NaiSeriesPlugin(Star):
             "/nai4、/nai5、/nai生图: 附图自动图生图; 引用图片先生成提示词再文生图\n"
             "--strength 0.6 --noise 0.1; 多图用 --image 1 选择; --img2img 可强制要求参考图\n"
             "步数支持 1-28; /nai重绘 沿用上次参考图重新生成\n"
+            "使用 --伪装 将结果作为 APNG 文件发送，封面在工作区的「APNG 伪装」中设置。\n"
+            "附上或引用 APNG 文件后，发送 --还原 即可提取普通 PNG。\n"
             "/nai排行 日|周|总: 查看生图排行榜，默认总榜\n"
             "单次锁定生图站: /nai5 描述 --生站 站点ID。省略时每次从首选站开始，明确未受理才切换。\n"
             "Nai系列生图\n/nai4 描述 或 /nai5 描述\n批量: /3nai4 描述 或 /3nai5 描述\n选项放描述后: --count 3 --preset 名称 --raw --size 832x1216 --steps 23 --scale 5 --model 完整模型名\n/预设 nai4|nai5 名称 (none 关闭预设)\n/nai预设 [nai4|nai5] [页码]: 查看图册, 不产生生图费用\n/nai预设展示 [nai4|nai5] 名称 + 附图/引用图: 设置展示图(管理员)\n/nai预设试画 [nai4|nai5] 名称: 生成并保存样图(付费, 管理员)\n/nai模型 完整名 + /nai生图 描述\n/nai状态 /nai重绘 /nai任务\n/nai取消 [任务编号]: 取消自己当前会话的任务\n/nai取图 任务编号: 重新发送已保存图片, 不重新生图\n设置按当前用户和会话分别保存, 两模型预设互不影响."
