@@ -602,8 +602,9 @@ class NaiSeriesPlugin(Star):
         )
         cover_id = ""
         onebot_self_id = ""
-        if flags.get("伪装"):
-            cover_id = self.store.get(APNG_COVER_KEY, "")
+        saved_cover, apng_enabled = self.store.apng_settings()
+        if apng_enabled or flags.get("伪装"):
+            cover_id = saved_cover
             if not cover_id or not self.store.reference_path(cover_id).is_file():
                 raise ValueError("请先在工作区「APNG 伪装」中设置封面图")
             self_id_getter = getattr(event, "get_self_id", None)
@@ -794,31 +795,43 @@ class NaiSeriesPlugin(Star):
             raise GenerationError(f"QQ 文件上传失败{detail}，可用 /nai取图 取回 APNG") from exc
 
     async def apng_cover(self):
-        """Read or replace the global APNG cover from the authenticated dashboard."""
+        """Read or update global APNG settings from the authenticated dashboard."""
         if not web_request.username:
             return error_response("请先登录 AstrBot", status_code=401)
 
-        cover = b""
         try:
             if web_request.method == "POST":
                 data = await web_request.json(default={})
-                encoded = data.get("image") if isinstance(data, dict) else None
-                if not isinstance(encoded, str):
-                    return error_response("封面图数据无效", status_code=400)
-                if len(encoded) > (APNG_COVER_LIMIT + 2) // 3 * 4:
-                    return error_response("封面图不得超过 8 MiB", status_code=400)
-                cover_id = ""
-                if encoded:
-                    raw = await asyncio.to_thread(base64.b64decode, encoded, validate=True)
-                    cover = await asyncio.to_thread(normalize_apng_cover, raw)
-                    cover_id = self.store.save_reference(APNG_COVER_KEY, cover)
-                self.store.put(APNG_COVER_KEY, cover_id)
+                if not isinstance(data, dict) or not {"image", "enabled"}.intersection(data):
+                    return error_response("APNG 设置无效", status_code=400)
+                if "enabled" in data and not isinstance(data["enabled"], bool):
+                    return error_response("默认启用开关必须是布尔值", status_code=400)
+                new_cover = None
+                if "image" in data:
+                    encoded = data["image"]
+                    if not isinstance(encoded, str):
+                        return error_response("封面图数据无效", status_code=400)
+                    if len(encoded) > (APNG_COVER_LIMIT + 2) // 3 * 4:
+                        return error_response("封面图不得超过 8 MiB", status_code=400)
+                    new_cover = ""
+                    if encoded:
+                        raw = await asyncio.to_thread(base64.b64decode, encoded, validate=True)
+                        cover = await asyncio.to_thread(normalize_apng_cover, raw)
+                        new_cover = self.store.save_reference(APNG_COVER_KEY, cover)
+                cover_id, enabled = self.store.apng_settings()
+                if new_cover is not None:
+                    cover_id = new_cover
+                enabled = data.get("enabled", enabled and bool(cover_id))
+                if enabled and (not cover_id or not self.store.reference_path(cover_id).is_file()):
+                    return error_response("请先保存封面图，再开启默认伪装", status_code=400)
+                self.store.put(APNG_COVER_KEY, {"cover_id": cover_id, "enabled": enabled})
             else:
-                cover_id = self.store.get(APNG_COVER_KEY, "")
-                if cover_id:
-                    path = self.store.reference_path(cover_id)
-                    if path.is_file():
-                        cover = await asyncio.to_thread(path.read_bytes)
+                cover_id, enabled = self.store.apng_settings()
+            cover = b""
+            if cover_id:
+                path = self.store.reference_path(cover_id)
+                if path.is_file():
+                    cover = await asyncio.to_thread(path.read_bytes)
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
         except OSError:
@@ -830,6 +843,7 @@ class NaiSeriesPlugin(Star):
                 if cover
                 else "",
                 "max_bytes": APNG_COVER_LIMIT,
+                "enabled": enabled,
             }
         )
 
@@ -1992,7 +2006,7 @@ class NaiSeriesPlugin(Star):
             "/nai4、/nai5、/nai生图: 附图自动图生图; 引用图片先生成提示词再文生图\n"
             "--strength 0.6 --noise 0.1; 多图用 --image 1 选择; --img2img 可强制要求参考图\n"
             "步数支持 1-28; /nai重绘 沿用上次参考图重新生成\n"
-            "使用 --伪装 将结果作为 APNG 文件发送，封面在工作区的「APNG 伪装」中设置。\n"
+            "工作区的「APNG 伪装」可设置封面并开启默认伪装，也可用 --伪装 单次启用。\n"
             "附上或引用 APNG 文件后，发送 --还原 即可提取普通 PNG。\n"
             "/nai排行 日|周|总: 查看生图排行榜，默认总榜\n"
             "单次锁定生图站: /nai5 描述 --生站 站点ID。省略时每次从首选站开始，明确未受理才切换。\n"

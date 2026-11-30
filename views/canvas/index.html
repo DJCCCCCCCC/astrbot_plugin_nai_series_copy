@@ -136,7 +136,7 @@
     <section id="panel-apng" role="tabpanel" aria-labelledby="tab-apng" tabindex="0" hidden>
       <header>
         <h2>APNG 伪装</h2>
-        <p>生图指令带上 <code>--伪装</code> 时，插件会使用这里的封面，并以 APNG 文件发送。</p>
+        <p>单次生图可在指令中加 <code>--伪装</code>，使用这里的封面并以 APNG 文件发送。</p>
         <p>在聊天中引用 APNG 文件并发送 <code>--还原</code>，可提取原画面。</p>
       </header>
       <div class="workspace">
@@ -147,6 +147,10 @@
           <div class="library-actions">
             <button type="submit" id="apng-cover-save" disabled>保存封面</button>
             <button type="button" id="apng-cover-remove" disabled>移除封面</button>
+          </div>
+          <div class="cover-default">
+            <label class="check"><input id="apng-default" type="checkbox" role="switch" aria-describedby="apng-default-hint" disabled> 聊天默认发送 APNG</label>
+            <p id="apng-default-hint" class="mode-note">保存封面后即可开启。</p>
           </div>
           <p id="apng-cover-status" class="panel-status" role="status"></p>
         </form>

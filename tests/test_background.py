@@ -744,6 +744,51 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.call_action.await_args.kwargs["user_id"], 456)
         self.assertEqual(call_order, ["relay", "upload_group_file", "relay", "upload_private_file"])
 
+    async def test_apng_default_can_be_enabled_for_chat_jobs(self):
+        from astrbot.api.message_components import File, Image
+        from astrbot_plugin_nai_series.storage import APNG_COVER_KEY
+
+        event = Event()
+        model = "nai-diffusion-5-full"
+        request = SimpleNamespace(
+            username="alice", method="POST", json=AsyncMock(return_value={"enabled": True})
+        )
+        with patch("astrbot_plugin_nai_series.main.web_request", request):
+            self.assertEqual((await self.plugin.apng_cover()).status_code, 400)
+            cover_id = self.plugin.store.save_reference(APNG_COVER_KEY, png())
+            self.plugin.store.put(APNG_COVER_KEY, cover_id)
+            request.method = "GET"
+            old_settings = json.loads((await self.plugin.apng_cover()).body)
+            self.assertFalse(old_settings["enabled"])
+            self.assertTrue(old_settings["cover"])
+
+            ordinary = await self.execute(event, model, "cat")
+            self.assertFalse(ordinary["apng_cover_id"])
+            self.assertIsInstance(
+                self.plugin.context.send_message.await_args.args[1].chain[0], Image
+            )
+
+            request.method = "POST"
+            self.assertTrue(json.loads((await self.plugin.apng_cover()).body)["enabled"])
+            default_apng = await self.execute(event, model, "cat")
+            self.assertEqual(default_apng["apng_cover_id"], cover_id)
+            self.assertIsInstance(
+                self.plugin.context.send_message.await_args.args[1].chain[0], File
+            )
+
+            request.json.return_value = {"enabled": False}
+            self.assertFalse(json.loads((await self.plugin.apng_cover()).body)["enabled"])
+            manual_apng = await self.execute(event, model, "cat", flags={"伪装": True})
+            self.assertEqual(manual_apng["apng_cover_id"], cover_id)
+
+            request.json.return_value = {"enabled": True}
+            self.assertTrue(json.loads((await self.plugin.apng_cover()).body)["enabled"])
+            request.json.return_value = {"image": ""}
+            cleared = json.loads((await self.plugin.apng_cover()).body)
+            self.assertEqual((cleared["cover"], cleared["enabled"]), ("", False))
+            final = await self.execute(event, model, "cat")
+            self.assertFalse(final["apng_cover_id"])
+
     async def test_restore_apng_from_attached_and_quoted_files(self):
         from astrbot.api.message_components import File, Image, Reply
         from astrbot_plugin_nai_series.apng import encode_apng

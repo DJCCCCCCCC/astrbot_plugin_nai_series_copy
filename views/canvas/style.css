@@ -260,6 +260,8 @@ summary { cursor: pointer; font-size: 14px; font-weight: 650; color: var(--accen
 }
 
 #apng-cover-form .library-actions { margin-top: 16px; }
+.cover-default { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.cover-default .check { margin: 0; }
 .cover-preview { min-height: 260px; align-self: start; }
 .cover-preview h3 { margin: 0; font-size: 18px; }
 .cover-preview img { max-height: min(55vh, 440px); }

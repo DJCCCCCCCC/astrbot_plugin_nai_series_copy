@@ -52,6 +52,14 @@ class Store:
                 (key, json.dumps(value, ensure_ascii=False)),
             )
 
+    def apng_settings(self) -> tuple[str, bool]:
+        """Return the cover reference and whether chat jobs use it by default."""
+        settings = self.get(APNG_COVER_KEY, "")
+        if isinstance(settings, dict):
+            return settings.get("cover_id", ""), settings.get("enabled") is True
+        # Older versions stored the cover ID directly.
+        return (settings if isinstance(settings, str) else ""), False
+
     def preview_path(self, preset):
         key = hashlib.sha256(f"{preset.family}:{preset.id}".encode()).hexdigest()
         return self.previews / f"{key}.png"
@@ -176,8 +184,10 @@ class Store:
         with self.connect() as db:
             for key, value in db.execute("SELECT key, value FROM state"):
                 state = json.loads(value)
-                if key == APNG_COVER_KEY and isinstance(state, str):
-                    keep.add(state)
+                if key == APNG_COVER_KEY:
+                    cover_id = state.get("cover_id") if isinstance(state, dict) else state
+                    if isinstance(cover_id, str):
+                        keep.add(cover_id)
                 elif isinstance(state, dict):
                     request = state.get("last_request") or {}
                     keep.update((request.get("reference_id"), request.get("precise_reference_id")))

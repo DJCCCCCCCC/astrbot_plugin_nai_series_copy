@@ -3,6 +3,8 @@ const form = document.querySelector('#apng-cover-form');
 const input = document.querySelector('#apng-cover-file');
 const save = document.querySelector('#apng-cover-save');
 const remove = document.querySelector('#apng-cover-remove');
+const defaultOutput = document.querySelector('#apng-default');
+const defaultHint = document.querySelector('#apng-default-hint');
 const status = document.querySelector('#apng-cover-status');
 const hint = document.querySelector('#apng-cover-hint');
 const previewTitle = document.querySelector('#apng-cover-preview-title');
@@ -11,6 +13,7 @@ preview.alt = 'APNG 封面';
 const placeholder = document.querySelector('#apng-cover-empty');
 const mimeTypes = ['image/png', 'image/jpeg', 'image/webp'];
 let storedCover = '';
+let defaultEnabled = false;
 let selectedPreview = '';
 let limit = 0;
 let loaded = false;
@@ -20,6 +23,11 @@ function renderCover() {
   input.disabled = !loaded || busy;
   save.disabled = !loaded || busy || !selectedPreview;
   remove.disabled = !loaded || busy || !storedCover;
+  defaultOutput.disabled = !loaded || busy || (!storedCover && !defaultEnabled);
+  defaultOutput.checked = defaultEnabled;
+  if (storedCover) defaultHint.textContent = '开启后，聊天生图默认使用这张封面。';
+  else if (defaultEnabled) defaultHint.textContent = '封面已失效，请重新保存封面或关闭默认发送。';
+  else defaultHint.textContent = '保存封面后即可开启。';
   previewTitle.textContent = selectedPreview ? '待保存封面' : '封面预览';
   const source = selectedPreview || storedCover;
   placeholder.hidden = Boolean(source);
@@ -33,6 +41,11 @@ function renderCover() {
   }
 }
 
+function applySettings(result) {
+  storedCover = result.cover;
+  defaultEnabled = result.enabled === true;
+}
+
 export async function loadApngCover() {
   if (loaded || busy) return;
   busy = true;
@@ -41,7 +54,7 @@ export async function loadApngCover() {
   try {
     await bridge.ready();
     const result = await bridge.apiGet('apng/cover');
-    storedCover = result.cover;
+    applySettings(result);
     limit = result.max_bytes;
     hint.textContent = `支持 PNG、JPEG、WebP，最大 ${limit / 1048576} MiB。`;
     loaded = true;
@@ -103,7 +116,7 @@ async function updateCover(file) {
       });
     }
     const result = await bridge.apiPost('apng/cover', {image});
-    storedCover = result.cover;
+    applySettings(result);
     clearSelection();
     status.textContent = file ? '封面已保存。' : '封面已移除。';
   } catch (error) {
@@ -121,4 +134,24 @@ form.addEventListener('submit', event => {
 });
 remove.addEventListener('click', () => {
   if (storedCover) updateCover();
+});
+defaultOutput.addEventListener('change', async () => {
+  if (defaultOutput.disabled) return;
+  const enabled = defaultOutput.checked;
+  busy = true;
+  status.textContent = '正在更新默认发送设置…';
+  renderCover();
+  defaultOutput.checked = enabled;
+  try {
+    applySettings(await bridge.apiPost('apng/cover', {enabled}));
+    status.textContent = defaultEnabled ? '聊天生图默认发送 APNG。' : '聊天生图默认发送普通图片。';
+  } catch (error) {
+    status.textContent = error.message || '更新默认发送设置失败，请重试。';
+  } finally {
+    busy = false;
+    renderCover();
+    if (!defaultOutput.disabled && document.activeElement === document.body && !form.closest('[hidden]')) {
+      defaultOutput.focus();
+    }
+  }
 });
