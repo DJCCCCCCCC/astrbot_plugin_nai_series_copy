@@ -19,6 +19,8 @@ from astrbot.api.web import error_response, json_response
 from astrbot.api.web import request as web_request
 from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.core.platform.astrbot_message import MessageMember
+from astrbot.core.platform.message_session import MessageSession
+from astrbot.core.platform.message_type import MessageType
 from astrbot.core.star.filter.command import GreedyStr
 
 from .apng import APNG_COVER_LIMIT, encode_apng, normalize_apng_cover, restore_apng
@@ -599,10 +601,14 @@ class NaiSeriesPlugin(Star):
             site_id, start_route=route, precise=bool(draft.precise_reference_type)
         )
         cover_id = ""
+        onebot_self_id = ""
         if flags.get("伪装"):
             cover_id = self.store.get(APNG_COVER_KEY, "")
             if not cover_id or not self.store.reference_path(cover_id).is_file():
                 raise ValueError("请先在工作区「APNG 伪装」中设置封面图")
+            self_id_getter = getattr(event, "get_self_id", None)
+            if event.get_platform_name() == "aiocqhttp" and callable(self_id_getter):
+                onebot_self_id = str(self_id_getter() or "")
         name_getter = getattr(event, "get_sender_name", None)
         if callable(name_getter):
             nickname = str(name_getter() or "").strip()
@@ -627,6 +633,7 @@ class NaiSeriesPlugin(Star):
                 "vision_reference_id": flags.get("vision_reference_id", ""),
                 "avatar_reference_ids": flags.get("avatar_reference_ids", ()),
                 "apng_cover_id": cover_id,
+                "onebot_self_id": onebot_self_id,
                 "artist": preset.artist_prompt if preset else "",
                 "raw": bool(snapshot or flags.get("raw")),
                 "silent": silent,
@@ -750,6 +757,41 @@ class NaiSeriesPlugin(Star):
         )
         if matched is False:
             raise RuntimeError("platform_unavailable")
+
+    async def _send_apng_file(self, umo: str, path: Path, name: str, self_id: str = ""):
+        """Send an APNG byte-for-byte through the conversation's file transport."""
+        session = MessageSession.from_str(umo)
+        lookup = getattr(self.context, "get_platform_inst", None)
+        platform = lookup(session.platform_id) if callable(lookup) else None
+        if platform is None or platform.meta().name != "aiocqhttp":
+            await self._send(umo, [File(name=name, file=str(path))])
+            return
+
+        if session.message_type == MessageType.GROUP_MESSAGE:
+            action, target = "upload_group_file", "group_id"
+            recipient = session.session_id.rsplit("_", 1)[-1]
+        else:
+            action, target = "upload_private_file", "user_id"
+            recipient = session.session_id
+        if not recipient.isdigit():
+            raise GenerationError("QQ 会话编号无效，APNG 文件已保留")
+
+        # Passing bytes avoids requiring AstrBot and NapCat to share a filesystem.
+        data = await asyncio.to_thread(path.read_bytes)
+        encoded = await asyncio.to_thread(base64.b64encode, data)
+        params = {
+            target: int(recipient),
+            "name": name,
+            "file": "base64://" + encoded.decode("ascii"),
+        }
+        if self_id.isdigit():
+            params["self_id"] = int(self_id)
+        try:
+            await asyncio.wait_for(platform.get_client().call_action(action, **params), timeout=120)
+        except Exception as exc:
+            code = getattr(exc, "retcode", None)
+            detail = f"（OneBot {code}）" if type(code) is int else ""
+            raise GenerationError(f"QQ 文件上传失败{detail}，可用 /nai取图 取回 APNG") from exc
 
     async def apng_cover(self):
         """Read or replace the global APNG cover from the authenticated dashboard."""
@@ -1407,23 +1449,21 @@ class NaiSeriesPlugin(Star):
                 queue.transition(job, "delivered")
                 return
             image = await asyncio.to_thread(self.store.image_path(job["id"]).read_bytes)
+            apng_path = None
             if cover_id := job.get("apng_cover_id"):
                 try:
                     cover = await asyncio.to_thread(self.store.reference_path(cover_id).read_bytes)
                     apng = await asyncio.to_thread(encode_apng, image, cover)
-                    path = self.store.apng_path(job["id"])
-                    temp = path.with_suffix(".tmp")
+                    apng_path = self.store.apng_path(job["id"])
+                    temp = apng_path.with_suffix(".tmp")
                     await asyncio.to_thread(temp.write_bytes, apng)
                     temp.chmod(0o600)
-                    temp.replace(path)
+                    temp.replace(apng_path)
                 except ValueError as exc:
                     raise GenerationError(f"APNG 伪装失败：{exc}") from exc
                 except OSError as exc:
                     raise GenerationError("APNG 伪装失败，无法读取封面或保存文件") from exc
-                components = [File(name=f"nai-{job['id']}-apng.png", file=str(path))]
-            else:
-                components = [Image.fromBytes(image)]
-            queue.transition(job, "sending")
+            message = ""
             if job["request"].get("precise_reference_type"):
                 status = job.get("precise_reference_status", "unknown")
                 message = {
@@ -1431,10 +1471,27 @@ class NaiSeriesPlugin(Star):
                     "parameters_present": "",
                     "unknown": "无法从结果元数据验证精准参考是否生效。图片已生成，未自动重试。",
                 }.get(status, "无法从结果元数据验证精准参考是否生效。图片已生成，未自动重试。")
+            queue.transition(job, "sending")
+            if apng_path is None:
+                components = [Image.fromBytes(image)]
                 if message:
                     components.append(Plain(message))
-            await self._send(job["umo"], components)
+                await self._send(job["umo"], components)
+            else:
+                await self._send_apng_file(
+                    job["umo"],
+                    apng_path,
+                    f"nai-{job['id']}-apng.png",
+                    job.get("onebot_self_id", ""),
+                )
             queue.transition(job, "delivered")
+            if apng_path is not None and message:
+                try:
+                    await self._send(job["umo"], [Plain(message)])
+                except Exception:
+                    logger.warning(
+                        "[NaiSeries] APNG reference notice failed for task=%s", job["id"]
+                    )
             logger.info(
                 "[NaiSeries] delivered task=%s model=%s", job["id"], job["request"]["model"]
             )
@@ -1910,7 +1967,15 @@ class NaiSeriesPlugin(Star):
             if not path.is_file():
                 yield event.plain_result("未找到该任务的 APNG 文件")
                 return
-            yield event.chain_result([File(name=f"nai-{job['id']}-apng.png", file=str(path))])
+            event.should_call_llm(True)
+            try:
+                await self._send_apng_file(
+                    job["umo"], path, f"nai-{job['id']}-apng.png", job.get("onebot_self_id", "")
+                )
+            except (GenerationError, OSError, RuntimeError) as exc:
+                yield event.plain_result(
+                    str(exc) if isinstance(exc, GenerationError) else "发送 APNG 文件失败"
+                )
             return
         data = await asyncio.to_thread(self.store.image_path(job["id"]).read_bytes)
         yield event.chain_result([Image.fromBytes(data)])

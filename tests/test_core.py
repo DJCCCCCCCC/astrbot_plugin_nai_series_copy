@@ -256,14 +256,17 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         character = GenerationRequest(
             original, "cat", "", precise_reference_type="character", precise_reference_image="image"
         )
-        for mode, override, request, expected in (
-            ("openai", " Vendor/Model-A ", ordinary, "Vendor/Model-A"),
-            ("openai", "  ", ordinary, original),
-            ("native", "nai5", ordinary, "nai5"),
-            ("native", " nai-diffusion-5-full-cr ", character, "nai-diffusion-5-full-cr"),
-            ("native", "", character, original),
+        cr = "nai-diffusion-5-full-cr"
+        for mode, override, reference_model, request, expected in (
+            ("openai", " Vendor/Model-A ", cr, ordinary, "Vendor/Model-A"),
+            ("openai", "  ", cr, ordinary, original),
+            ("native", "nai5", cr, ordinary, "nai5"),
+            ("native", "", cr, ordinary, original),
+            ("native", "custom-standard", f" {cr} ", character, cr),
+            ("native", f" {cr} ", "  ", character, cr),
+            ("native", "", "", character, original),
         ):
-            with self.subTest(mode=mode, override=override):
+            with self.subTest(mode=mode, override=override, reference_model=reference_model):
                 router = ProviderRouter(
                     {
                         "image_endpoints": [
@@ -274,6 +277,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
                                 "request_mode": mode,
                                 "supports_precise_reference": True,
                                 "model": override,
+                                "precise_reference_model": reference_model,
                             }
                         ]
                     }
@@ -299,9 +303,18 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
                         "api_key": name,
                         "request_mode": "native",
                         "supports_precise_reference": True,
-                        "model": model,
+                        **overrides,
                     }
-                    for name, model in (("legacy", "nai-diffusion-4-5-full"), ("default", ""))
+                    for name, overrides in (
+                        (
+                            "legacy",
+                            {
+                                "model": "nai-diffusion-5-full",
+                                "precise_reference_model": "nai-diffusion-4-5-full",
+                            },
+                        ),
+                        ("default", {}),
+                    )
                 ]
             }
         )

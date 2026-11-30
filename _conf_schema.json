@@ -12,8 +12,9 @@
           "base_url": {"description": "图片接口地址", "type": "string", "default": "", "hint": "原生模式也可填写完整的生图地址，例如 https://站点/ai/generate-image。"},
           "api_key": {"description": "图片接口密钥", "type": "string", "default": "", "secret": true},
           "request_mode": {"description": "请求模式", "type": "string", "options": ["openai", "native"], "labels": ["OpenAI Images", "NovelAI 原生"], "default": "openai"},
-          "model": {"description": "自定义模型", "type": "string", "default": "", "hint": "填写站点要求的完整模型 ID，例如 nai-diffusion-5-full-cr。留空时使用本次请求选定的模型。"},
-          "supports_precise_reference": {"description": "支持精准参考", "type": "bool", "default": false, "condition": {"request_mode": "native"}, "hint": "开启后，使用 --ref、--角色 或 --服装 的请求可自动选择此站。请确认该站支持所用模型的精准参考。"}
+          "model": {"description": "自定义模型", "type": "string", "default": "", "hint": "填写本站默认使用的完整模型 ID，例如 nai-diffusion-5-full。留空时使用本次请求选定的模型。"},
+          "supports_precise_reference": {"description": "支持精准参考", "type": "bool", "default": false, "condition": {"request_mode": "native"}, "hint": "开启后，使用 --ref、--角色 或 --服装 的请求可自动选择此站。请确认该站支持所用模型的精准参考。"},
+          "precise_reference_model": {"description": "自定义精准参考模型", "type": "string", "default": "", "condition": {"request_mode": "native", "supports_precise_reference": true}, "hint": "仅在此站处理精准参考时使用，例如仅支持角色参考的 nai-diffusion-5-full-cr。留空时沿用本站的自定义模型或本次请求选定的模型。"}
         }
       }
     },

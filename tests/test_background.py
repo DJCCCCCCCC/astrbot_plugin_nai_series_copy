@@ -655,8 +655,94 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.store.image_path(job["id"]).read_bytes(), png())
 
         fetched = [item async for item in self.plugin.cmd_retrieve(event, job["id"])]
-        self.assertIsInstance(fetched[0][0], File)
-        self.assertEqual(fetched[0][0].file, chain[0].file)
+        self.assertEqual(fetched, [])
+        resent = self.plugin.context.send_message.await_args.args[1].chain[0]
+        self.assertIsInstance(resent, File)
+        self.assertEqual(resent.file, chain[0].file)
+
+    async def test_relay_apng_is_encoded_before_qq_file_upload(self):
+        import zipfile
+
+        from aiocqhttp.exceptions import ActionFailed
+        from aiohttp import web
+        from astrbot_plugin_nai_series.apng import restore_apng
+        from astrbot_plugin_nai_series.storage import APNG_COVER_KEY
+        from PIL import Image
+
+        call_order = []
+        art = png()
+        with io.BytesIO() as archive:
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("image.png", art)
+            relay_data = archive.getvalue()
+
+        async def generate(request):
+            payload = await request.json()
+            self.assertEqual(payload["model"], "nai-diffusion-5-full")
+            call_order.append("relay")
+            return web.Response(body=relay_data, content_type="application/octet-stream")
+
+        async def upload(action, **params):
+            call_order.append(action)
+            data = base64.b64decode(params["file"].removeprefix("base64://"), validate=True)
+            with Image.open(io.BytesIO(data)) as packaged:
+                self.assertTrue(packaged.default_image)
+                self.assertEqual(packaged.convert("RGB").getpixel((32, 32)), (0, 0, 255))
+            with Image.open(io.BytesIO(restore_apng(data))) as restored:
+                self.assertEqual(restored.convert("RGB").getpixel((32, 32)), (255, 165, 0))
+
+        relay = web.Application()
+        relay.router.add_post("/ai/generate-image", generate)
+        runner = web.AppRunner(relay)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        self.plugin.router = ProviderRouter(
+            {
+                "image_endpoints": [
+                    {
+                        "id": "relay",
+                        "request_mode": "native",
+                        "base_url": f"http://127.0.0.1:{port}/ai/generate-image",
+                        "api_key": "test",
+                    }
+                ]
+            }
+        )
+        cover = io.BytesIO()
+        Image.new("RGB", (64, 64), "blue").save(cover, format="PNG")
+        cover_id = self.plugin.store.save_reference(APNG_COVER_KEY, cover.getvalue())
+        self.plugin.store.put(APNG_COVER_KEY, cover_id)
+        api = SimpleNamespace(call_action=AsyncMock(side_effect=upload))
+        platform = SimpleNamespace(
+            meta=lambda: SimpleNamespace(name="aiocqhttp"), get_client=lambda: api
+        )
+        self.plugin.context.get_platform_inst = MagicMock(return_value=platform)
+
+        event = Event()
+        event.get_platform_name = lambda: "aiocqhttp"
+        event.get_self_id = lambda: "987"
+        event.unified_msg_origin = "qq-adapter:GroupMessage:member_123"
+        group = await self.execute(event, "nai-diffusion-5-full", "cat", flags={"伪装": True})
+        self.assertEqual(group["state"], "delivered")
+        self.assertEqual(call_order, ["relay", "upload_group_file"])
+        self.assertEqual(api.call_action.await_args.kwargs["group_id"], 123)
+        self.assertEqual(api.call_action.await_args.kwargs["self_id"], 987)
+
+        event.unified_msg_origin = "qq-adapter:FriendMessage:456"
+        api.call_action.side_effect = ActionFailed({"retcode": 100, "status": "failed"})
+        private = await self.execute(event, "nai-diffusion-5-full", "cat", flags={"伪装": True})
+        self.assertEqual(private["state"], "send_unknown")
+        self.assertIn("OneBot 100", private["generation_error"])
+        self.assertTrue(self.plugin.store.apng_path(private["id"]).is_file())
+        api.call_action.side_effect = upload
+        self.assertEqual(
+            [item async for item in self.plugin.cmd_retrieve(event, private["id"])], []
+        )
+        self.assertEqual(api.call_action.await_args.args[0], "upload_private_file")
+        self.assertEqual(api.call_action.await_args.kwargs["user_id"], 456)
+        self.assertEqual(call_order, ["relay", "upload_group_file", "relay", "upload_private_file"])
 
     async def test_restore_apng_from_attached_and_quoted_files(self):
         from astrbot.api.message_components import File, Image, Reply

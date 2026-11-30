@@ -586,6 +586,7 @@ class ProviderRouter:
         timeout = int(config.get("request_timeout", 300))
         self.providers: list[OpenAIImagesProvider | OfficialNovelAIProvider] = []
         self.model_overrides: dict[str, str] = {}
+        self.precise_reference_models: dict[str, str] = {}
         self.next_index = 0
         entries = config.get("image_endpoints", [])
         self.migrated_endpoints: list[dict[str, Any]] = []
@@ -663,6 +664,10 @@ class ProviderRouter:
             custom_model = str(entry.get("model") or "").strip()
             if custom_model:
                 self.model_overrides[name] = custom_model
+            if mode == "native" and entry.get("supports_precise_reference") is True:
+                reference_model = str(entry.get("precise_reference_model") or "").strip()
+                if reference_model:
+                    self.precise_reference_models[name] = reference_model
 
     @property
     def precise_reference_routes(self) -> list[str]:
@@ -695,6 +700,8 @@ class ProviderRouter:
                 raise GenerationError("没有启用精准参考的生图线路, 未提交生图")
         for provider in candidates:
             model = self.model_overrides.get(provider.name, request.model)
+            if precise:
+                model = self.precise_reference_models.get(provider.name, model)
             try:
                 outgoing = replace(request, model=model, request_mode=provider.request_mode)
             except ValueError as exc:
