@@ -18,6 +18,8 @@ def generation_args(text):
             match.end() : matches[index + 1].start() if index + 1 < len(matches) else len(text)
         ].strip()
         key = match.group(1)
+        if key == "服装":
+            raise ValueError("服装精准参考请使用 --ref 服装 序号，例如 --ref 服装 2")
         if key in flags:
             raise ValueError(f"重复参数 --{key}")
         if key in ("raw", "img2img", "伪装", "还原"):
@@ -28,6 +30,17 @@ def generation_args(text):
             if not value:
                 raise ValueError(f"--{key} 缺少值")
             flags[key] = value.strip('"')
+    if "ref" in flags:
+        parts = re.sub(r"\s*([+＋])\s*", r"\1", flags["ref"]).split()
+        if not parts or len(parts) > 2:
+            raise ValueError("精准参考格式为 --ref 类型 [图片序号]")
+        flags["ref"] = parts[0]
+        if len(parts) == 2:
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", parts[1]):
+                raise ValueError("精准参考图片序号必须是从 1 开始的整数（最多三位）")
+            if "image" in flags:
+                raise ValueError("--ref 已指定图片序号，请去掉 --image")
+            flags["ref_index"] = parts[1]
     if "生站" in flags:
         if not flags["生站"].strip():
             raise ValueError("--生站 缺少生图站 ID")

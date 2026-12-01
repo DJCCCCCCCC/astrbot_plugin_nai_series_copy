@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -59,6 +60,7 @@ NAI_TOOLS = tuple(
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 TRANSLATION_IMAGE_THRESHOLD = 300
 CANVAS_REFERENCE_LIMIT = 8 * 1024 * 1024
+APNG_DEFAULT_KEY = "apng_default_enabled"
 
 
 class BatchCommandWakeFilter(filter.CustomFilter):
@@ -115,6 +117,10 @@ class NaiSeriesPlugin(Star):
         )
         self._tool_names = []
         changed = False
+        if config.get(APNG_DEFAULT_KEY) is None:
+            # A null schema default distinguishes an upgrade from an explicit off setting.
+            _, config[APNG_DEFAULT_KEY] = self.store.apng_settings()
+            changed = True
         if self.translator.migrated_models is not None:
             config["translator_models"] = self.translator.migrated_models
             changed = True
@@ -403,42 +409,15 @@ class NaiSeriesPlugin(Star):
             precise_reference_type=flags.get("ref", ""),
             precise_reference_strength=float(flags.get("ref-strength", 1.0)),
             precise_reference_id=flags.get("precise_reference_id", ""),
+            character_prompts=flags.get("character_prompts", ()),
         )
 
     async def _reference_flags(self, event, model, prompt, flags, describe_reply=False):
         self._check_access(event)
-        if any(key in flags for key in ("参考", "角色", "服装")):
-            return await self._explicit_reference_flags(event, model, prompt, flags)
         if "ref-strength" in flags and "ref" not in flags:
             raise ValueError("使用 --ref-strength 时也需要通过 --ref 指定精准参考类型")
-        if "ref" in flags:
-            if any(key in flags for key in ("img2img", "strength", "noise")):
-                raise ValueError("精准参考不能与 --img2img、--strength 或 --noise 同时使用")
-            self._request(
-                model,
-                prompt,
-                self._preset(event, model, flags.get("preset")),
-                {**flags, "precise_reference_id": "0" * 64},
-            )
-            self._check_image_route(
-                flags.get("生站", ""), start_route=flags.get("route", ""), precise=True
-            )
-            try:
-                async with asyncio.timeout(30):
-                    candidates = await collect_images(event, strict=True, fetch_current=False)
-                    data = await resolve_image(
-                        event,
-                        flags.get("image"),
-                        candidates=candidates,
-                        precise=True,
-                        reference_model=model,
-                    )
-            except TimeoutError:
-                raise ValueError("精准参考图读取超时, 请重新附图或引用") from None
-            return {
-                **flags,
-                "precise_reference_id": self.store.save_reference(self._key(event), data),
-            }
+        if "ref" in flags or "参考" in flags:
+            return await self._explicit_reference_flags(event, model, prompt, flags)
         candidates = None
         if describe_reply and not any(flags.get(key) for key in ("img2img", "strength", "noise")):
             try:
@@ -499,33 +478,32 @@ class NaiSeriesPlugin(Star):
         Raises:
             ValueError: The requested combination or image selection is invalid.
         """
-        if any(key in flags for key in ("ref", "image", "img2img", "strength", "noise")):
-            raise ValueError(
-                "请用 --参考、--角色 或 --服装 指定图片，避免与已有参考或图生图参数混用"
-            )
-        if "角色" in flags and "服装" in flags:
-            raise ValueError("--角色 和 --服装 只能选一个")
-        precise = "角色" if "角色" in flags else "服装" if "服装" in flags else ""
+        if any(key in flags for key in ("img2img", "strength", "noise")):
+            raise ValueError("普通参考和精准参考不能与 --img2img、--strength 或 --noise 同时使用")
+        precise = "ref" in flags
         visual = "参考" in flags
+        if visual and "image" in flags:
+            raise ValueError("使用 --参考 时请直接在 --ref 类型 后填写精准参考图序号，去掉 --image")
+        if visual and precise and "ref_index" not in flags:
+            raise ValueError("双图参考需要分别填写图片序号，例如 --参考 1 --ref 角色 2")
         if visual and (flags.get("raw") or not self.translator.enabled):
             raise ValueError("--参考 需要启用支持图片的翻译模型并使用翻译")
-        if "ref-strength" in flags and not precise:
-            raise ValueError("--ref-strength 需要配合 --角色 或 --服装")
-        selections = {key: flags[key] for key in ("参考", precise) if key in flags}
-        if any(not re.fullmatch(r"[1-9][0-9]{0,2}", index) for index in selections.values()):
-            raise ValueError("图片序号必须是从 1 开始的整数")
-        if len(set(selections.values())) != len(selections):
-            raise ValueError("普通参考和精准参考请选择不同的图片")
-        result = {key: value for key, value in flags.items() if key not in selections}
-        validation = result
+        result = flags.copy()
+        selections = {}
+        if visual:
+            index = result.pop("参考")
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", index):
+                raise ValueError("普通参考图片序号必须是从 1 开始的整数（最多三位）")
+            selections["参考"] = index
         if precise:
-            result["ref"] = precise
-            validation = {**result, "precise_reference_id": "0" * 64}
+            selections["ref"] = result.pop("ref_index", None) or result.pop("image", None)
+        if visual and precise and selections["参考"] == selections["ref"]:
+            raise ValueError("普通参考和精准参考请选择不同的图片")
         self._request(
             model,
             prompt or ("image" if visual else prompt),
             self._preset(event, model, result.get("preset")),
-            validation,
+            {**result, "precise_reference_id": "0" * 64} if precise else result,
         )
         if precise:
             self._check_image_route(
@@ -540,7 +518,7 @@ class NaiSeriesPlugin(Star):
                             event,
                             index,
                             candidates=candidates,
-                            precise=key == precise,
+                            precise=key == "ref",
                             reference_model=model,
                         )
                         for key, index in selections.items()
@@ -602,9 +580,8 @@ class NaiSeriesPlugin(Star):
         )
         cover_id = ""
         onebot_self_id = ""
-        saved_cover, apng_enabled = self.store.apng_settings()
-        if apng_enabled or flags.get("伪装"):
-            cover_id = saved_cover
+        if self.config.get(APNG_DEFAULT_KEY) is True or flags.get("伪装"):
+            cover_id, _ = self.store.apng_settings()
             if not cover_id or not self.store.reference_path(cover_id).is_file():
                 raise ValueError("请先在工作区「APNG 伪装」中设置封面图")
             self_id_getter = getattr(event, "get_self_id", None)
@@ -800,13 +777,14 @@ class NaiSeriesPlugin(Star):
             return error_response("请先登录 AstrBot", status_code=401)
 
         try:
+            data = None
+            new_cover = None
             if web_request.method == "POST":
                 data = await web_request.json(default={})
                 if not isinstance(data, dict) or not {"image", "enabled"}.intersection(data):
                     return error_response("APNG 设置无效", status_code=400)
                 if "enabled" in data and not isinstance(data["enabled"], bool):
                     return error_response("默认启用开关必须是布尔值", status_code=400)
-                new_cover = None
                 if "image" in data:
                     encoded = data["image"]
                     if not isinstance(encoded, str):
@@ -818,15 +796,29 @@ class NaiSeriesPlugin(Star):
                         raw = await asyncio.to_thread(base64.b64decode, encoded, validate=True)
                         cover = await asyncio.to_thread(normalize_apng_cover, raw)
                         new_cover = self.store.save_reference(APNG_COVER_KEY, cover)
-                cover_id, enabled = self.store.apng_settings()
-                if new_cover is not None:
-                    cover_id = new_cover
-                enabled = data.get("enabled", enabled and bool(cover_id))
+            saved_cover, _ = self.store.apng_settings()
+            cover_id = saved_cover if new_cover is None else new_cover
+            enabled = self.config.get(APNG_DEFAULT_KEY) is True
+            if data is not None:
+                enabled = data.get("enabled", enabled and new_cover != "")
                 if enabled and (not cover_id or not self.store.reference_path(cover_id).is_file()):
                     return error_response("请先保存封面图，再开启默认伪装", status_code=400)
-                self.store.put(APNG_COVER_KEY, {"cover_id": cover_id, "enabled": enabled})
-            else:
-                cover_id, enabled = self.store.apng_settings()
+                cover_changed = cover_id != saved_cover
+                previous_cover = self.store.get(APNG_COVER_KEY, "") if cover_changed else None
+                if cover_changed:
+                    self.store.put(APNG_COVER_KEY, cover_id)
+                previous_default = self.config.get(APNG_DEFAULT_KEY)
+                if enabled is not previous_default:
+                    self.config[APNG_DEFAULT_KEY] = enabled
+                    try:
+                        save_config = getattr(self.config, "save_config", None)
+                        if callable(save_config):
+                            save_config()
+                    except Exception as exc:
+                        self.config[APNG_DEFAULT_KEY] = previous_default
+                        if cover_changed:
+                            self.store.put(APNG_COVER_KEY, previous_cover)
+                        raise OSError("Failed to save the default APNG setting") from exc
             cover = b""
             if cover_id:
                 path = self.store.reference_path(cover_id)
@@ -834,7 +826,7 @@ class NaiSeriesPlugin(Star):
                     cover = await asyncio.to_thread(path.read_bytes)
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
-        except OSError:
+        except (OSError, sqlite3.Error):
             logger.exception("[NaiSeries] Failed to access the APNG cover")
             return error_response("读取或保存封面失败", status_code=500)
         return json_response(
@@ -1328,8 +1320,9 @@ class NaiSeriesPlugin(Star):
                 except (OSError, ValueError):
                     raise GenerationError("头像参考已失效，未提交生图") from None
                 queue.transition(job, "translating")
+                draft = GenerationRequest(**job["request"])
                 prompt = job["original_prompt"]
-                character_prompts = ()
+                character_prompts = draft.character_prompts
                 try:
                     if avatars:
                         translated = await self.translator.translate(prompt, avatars=avatars)
@@ -1359,7 +1352,6 @@ class NaiSeriesPlugin(Star):
                 except ValueError as exc:
                     # Translator errors contain a local summary, never an upstream body.
                     raise GenerationError(str(exc)) from None
-                draft = GenerationRequest(**job["request"])
                 request = (
                     draft
                     if job["raw"]
@@ -1580,8 +1572,30 @@ class NaiSeriesPlugin(Star):
             model = self._model(flags.pop("model", family))
             if family in ("nai4", "nai5") and model_family(model) != family:
                 raise ValueError(f"请使用 /{model_family(model)} 调用另一模型族")
+            if "角色" in flags:
+                role_id = flags.pop("角色").strip()
+                roles = [
+                    role
+                    for role in (self.config.get("character_references") or [])
+                    if isinstance(role, dict)
+                    and str(role.get("id") or "").strip().casefold() == role_id.casefold()
+                ]
+                if not role_id or not roles:
+                    raise ValueError(
+                        f"角色文本参考库中没有此 ID：{role_id or '未填写'}。"
+                        "图片精准参考请用 --ref 角色 [序号]"
+                    )
+                if len(roles) != 1:
+                    raise ValueError(f"角色文本参考库中有重复的 ID：{role_id}")
+                description = roles[0].get("prompt")
+                if not isinstance(description, str) or not 1 <= len(description.strip()) <= 2000:
+                    raise ValueError(f"角色 {role_id} 的描述应为 1–2000 字符")
+                flags["character_prompts"] = (description.strip(),)
             flags = await self._reference_flags(event, model, prompt, flags, describe_reply=True)
-            if not any(flags.get(key) for key in ("ref", "img2img", "vision_reference_id")):
+            if not any(
+                flags.get(key)
+                for key in ("ref", "img2img", "vision_reference_id", "character_prompts")
+            ):
                 prompt, mentioned = qq_avatar_prompt(event, prompt)
                 if mentioned:
                     if flags.get("raw") or not self.translator.enabled:
@@ -1998,15 +2012,16 @@ class NaiSeriesPlugin(Star):
     async def cmd_help(self, event: AstrMessageEvent):
         yield event.plain_result(
             "图生图: 附图或引用图片 + /nai图生图 描述 --model nai5\n"
-            "--ref、--角色、--服装 自动选择开启「支持精准参考」的原生生图站。\n"
+            "--ref 自动选择开启「支持精准参考」的原生生图站。\n"
             "附图或引用图片后发送 /nai5 描述 --ref 角色＋风格\n"
-            "双图参考可发 /nai5 描述 --参考 1 --角色 2，也可用 --服装 2。图片按附图在前、引用图在后的顺序编号。\n"
+            "多图参考可发 /nai5 描述 --参考 1 --ref 角色 2，也可指定 --ref 服装 3。图片按附图在前、引用图在后的顺序编号。\n"
+            "--角色 ID 使用插件配置中的角色文本描述，例如 /nai5 小猫 --角色 cat-01。\n"
             "参考类型有角色、风格、角色＋风格。NAI 5 还支持服装。\n"
             "QQ 可在描述里 @ 用户，把头像分别用作角色外观参考。需要支持图片的翻译模型。\n"
             "/nai4、/nai5、/nai生图: 附图自动图生图; 引用图片先生成提示词再文生图\n"
             "--strength 0.6 --noise 0.1; 多图用 --image 1 选择; --img2img 可强制要求参考图\n"
             "步数支持 1-28; /nai重绘 沿用上次参考图重新生成\n"
-            "工作区的「APNG 伪装」可设置封面并开启默认伪装，也可用 --伪装 单次启用。\n"
+            "工作区的「APNG 伪装」可设置封面。工作区和插件配置均可开启默认伪装，也可用 --伪装 单次启用。\n"
             "附上或引用 APNG 文件后，发送 --还原 即可提取普通 PNG。\n"
             "/nai排行 日|周|总: 查看生图排行榜，默认总榜\n"
             "单次锁定生图站: /nai5 描述 --生站 站点ID。省略时每次从首选站开始，明确未受理才切换。\n"

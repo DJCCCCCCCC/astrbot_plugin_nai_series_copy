@@ -470,23 +470,29 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         from PIL import Image
 
         buffers = []
-        for color in ("red", "blue"):
+        for color in ("red", "blue", "green"):
             output = io.BytesIO()
             Image.new("RGB", (64, 64), color).save(output, format="PNG")
             buffers.append(output.getvalue())
+        self.plugin.config["character_references"] = [{"id": "alice", "prompt": "red hair"}]
         self.plugin.router.precise_reference_routes = ["primary"]
         self.plugin.translator.enabled = True
         self.plugin.translator.translate = AsyncMock(
             return_value="POSITIVE: two people\nUNDESIRED: blurry"
         )
-        for flag, expected in (("角色", "character"), ("服装", "costume")):
+        for flag, expected, color in (
+            ("角色 2", "character", (0, 0, 255)),
+            ("服装 3", "costume", (0, 128, 0)),
+        ):
             with self.subTest(flag=flag):
                 self.plugin.translator.translate.reset_mock()
                 self.plugin.router.generate.reset_mock()
-                event = message_event([image_segment(buffers[0]), image_segment(buffers[1])])
+                event = message_event([image_segment(data) for data in buffers])
                 result = [
                     item
-                    async for item in self.plugin.cmd_nai5(event, f"替换人物 --参考 1 --{flag} 2")
+                    async for item in self.plugin.cmd_nai5(
+                        event, f"替换人物 --角色 alice --参考 1 --ref {flag}"
+                    )
                 ]
                 self.assertIn("已提交", str(result))
                 await self.finish()
@@ -497,17 +503,20 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(image.convert("RGB").getpixel((0, 0)), (255, 0, 0))
                 outbound = self.plugin.router.generate.await_args.args[0]
                 self.assertEqual(outbound.action, "generate")
+                self.assertEqual(outbound.character_prompts, ("red hair",))
                 self.assertFalse(outbound.image)
                 self.assertEqual(outbound.precise_reference_type, expected)
                 with Image.open(
                     io.BytesIO(base64.b64decode(outbound.precise_reference_image))
                 ) as image:
-                    self.assertEqual(image.convert("RGB").getpixel((0, 0)), (0, 0, 255))
+                    self.assertEqual(image.convert("RGB").getpixel((0, 0)), color)
                 self.assertNotEqual(
                     kwargs["image"], base64.b64decode(outbound.precise_reference_image)
                 )
 
     async def test_explicit_reference_options_work_independently(self):
+        from PIL import Image
+
         self.plugin.router.precise_reference_routes = ["primary"]
         self.plugin.translator.enabled = True
         self.plugin.translator.translate = AsyncMock(return_value="POSITIVE: cat")
@@ -518,21 +527,32 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.plugin.translator.translate.await_args.kwargs["image"])
         self.assertFalse(self.plugin.router.generate.await_args.args[0].precise_reference_type)
         self.plugin.translator.translate.reset_mock()
-        result = [item async for item in self.plugin.cmd_nai5(event, "猫 --角色 1")]
-        self.assertIn("已提交", str(result))
-        await self.finish()
-        self.assertEqual(
-            self.plugin.router.generate.await_args.args[0].precise_reference_type, "character"
-        )
-        self.assertNotIn("image", self.plugin.translator.translate.await_args.kwargs)
+        second = io.BytesIO()
+        Image.new("RGB", (64, 64), "blue").save(second, format="PNG")
+        event = message_event([image_segment(), image_segment(second.getvalue())])
+        for flags in ("--ref 角色 2", "--ref 角色 --image 2"):
+            with self.subTest(flags=flags):
+                result = [item async for item in self.plugin.cmd_nai5(event, "猫 " + flags)]
+                self.assertIn("已提交", str(result))
+                await self.finish()
+                request = self.plugin.router.generate.await_args.args[0]
+                self.assertEqual(request.precise_reference_type, "character")
+                with Image.open(
+                    io.BytesIO(base64.b64decode(request.precise_reference_image))
+                ) as img:
+                    self.assertEqual(img.convert("RGB").getpixel((0, 0)), (0, 0, 255))
+                self.assertNotIn("image", self.plugin.translator.translate.await_args.kwargs)
 
     async def test_explicit_reference_rejects_conflicts_and_bad_indices(self):
         self.plugin.router.precise_reference_routes = ["primary"]
         self.plugin.translator.enabled = True
         self.plugin.translator.translate = AsyncMock(return_value="cat")
         for flags in (
-            "--参考 1 --角色 1",
-            "--角色 1 --服装 2",
+            "--参考 1 --ref 角色 1",
+            "--ref 角色 1 --ref 服装 2",
+            "--ref 风格 0",
+            "--ref 服装 3",
+            "--ref 服装 x",
             "--参考 0",
             "--参考 3",
             "--参考 x",
@@ -542,11 +562,11 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
             "--参考 1 --img2img",
             "--参考 1 --strength 0.5",
             "--参考 1 --noise 0.2",
-            "--角色 1 --ref 风格",
-            "--角色 1 --image 1",
-            "--角色 1 --img2img",
-            "--角色 1 --strength 0.5",
-            "--角色 1 --noise 0.2",
+            "--参考 1 --ref 角色 --image 2",
+            "--ref 角色 1 --image 1",
+            "--ref 角色 1 --img2img",
+            "--ref 角色 1 --strength 0.5",
+            "--ref 角色 1 --noise 0.2",
         ):
             with self.subTest(flags=flags):
                 output = io.BytesIO()
@@ -556,6 +576,8 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
                 event = message_event([image_segment(), image_segment(output.getvalue())])
                 result = [item async for item in self.plugin.cmd_nai5(event, "猫 " + flags)]
                 self.assertIn("未完成", str(result))
+        result = [item async for item in self.plugin.cmd_nai5(event, "猫 --服装 2")]
+        self.assertIn("--ref 服装 2", str(result))
         self.plugin.translator.translate.assert_not_awaited()
         self.plugin.router.generate.assert_not_awaited()
         self.assertEqual(self.plugin.store.jobs(), [])
@@ -716,8 +738,8 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.translator.translate = AsyncMock(return_value="cat")
         for flags, site, precise_type in (
             ("--ref 风格", "precise", "style"),
-            ("--角色 1 --route ordinary", "precise", "character"),
-            ("--服装 1 --route disabled", "precise", "costume"),
+            ("--ref 角色 1 --route ordinary", "precise", "character"),
+            ("--ref 服装 1 --route disabled", "precise", "costume"),
             ("--参考 1", "ordinary", ""),
         ):
             with self.subTest(flags=flags):

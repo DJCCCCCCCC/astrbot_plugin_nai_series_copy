@@ -607,6 +607,40 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(message, str(replies))
         self.plugin.router.generate.assert_awaited_once()
 
+    async def test_text_character_reference_is_preserved_in_scene_translation_and_reroll(self):
+        self.plugin.config["character_references"] = [
+            {"id": "Cat-01", "prompt": " red scarf, white paws "},
+            {"id": "2", "prompt": "blue eyes, long hair"},
+        ]
+        self.plugin.translator.translate = AsyncMock(return_value="POSITIVE: rainy street")
+        event = Event()
+        replies = [item async for item in self.plugin.cmd_nai5(event, "猫走在雨里 --角色 cat-01")]
+        self.assertIn("已提交", str(replies))
+        await self.finish()
+        sent = self.plugin.router.generate.await_args.args[0]
+        self.assertIn("rainy street", sent.prompt)
+        self.assertEqual(sent.character_prompts, ("red scarf, white paws",))
+        self.assertEqual(sent.precise_reference_type, "")
+        self.assertFalse(sent.precise_reference_image)
+
+        [item async for item in self.plugin.cmd_nai5(event, "portrait --角色 2 --raw")]
+        await self.finish()
+        self.assertEqual(
+            self.plugin.router.generate.await_args.args[0].character_prompts,
+            ("blue eyes, long hair",),
+        )
+        self.plugin.config["character_references"] = []
+        [item async for item in self.plugin.cmd_reroll(event)]
+        await self.finish()
+        self.assertEqual(
+            self.plugin.router.generate.await_args.args[0].character_prompts,
+            ("blue eyes, long hair",),
+        )
+        missing = [item async for item in self.plugin.cmd_nai5(event, "猫 --角色 2")]
+        self.assertIn("角色文本参考库中没有此 ID", str(missing))
+        self.assertEqual(self.plugin.router.generate.await_count, 3)
+        self.plugin.translator.translate.assert_awaited_once_with("猫走在雨里")
+
     async def test_apng_cover_management_and_chat_delivery(self):
         from astrbot.api.message_components import File
         from PIL import Image
@@ -748,6 +782,12 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         from astrbot.api.message_components import File, Image
         from astrbot_plugin_nai_series.storage import APNG_COVER_KEY
 
+        class Config(dict):
+            def save_config(self):
+                self.saved = dict(self)
+
+        config = Config(self.plugin.config, apng_default_enabled=False)
+        self.plugin.config = config
         event = Event()
         model = "nai-diffusion-5-full"
         request = SimpleNamespace(
@@ -755,9 +795,16 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch("astrbot_plugin_nai_series.main.web_request", request):
             self.assertEqual((await self.plugin.apng_cover()).status_code, 400)
-            cover_id = self.plugin.store.save_reference(APNG_COVER_KEY, png())
-            self.plugin.store.put(APNG_COVER_KEY, cover_id)
+            config["apng_default_enabled"] = True
             request.method = "GET"
+            self.assertTrue(json.loads((await self.plugin.apng_cover()).body)["enabled"])
+            with self.assertRaisesRegex(ValueError, "设置封面图"):
+                self.plugin._submit(event, model, "cat")
+            self.assertEqual(self.plugin.store.jobs(), [])
+            config["apng_default_enabled"] = False
+            cover_id = self.plugin.store.save_reference(APNG_COVER_KEY, png())
+            # An explicit config switch is authoritative even if SQLite still has the old flag.
+            self.plugin.store.put(APNG_COVER_KEY, {"cover_id": cover_id, "enabled": True})
             old_settings = json.loads((await self.plugin.apng_cover()).body)
             self.assertFalse(old_settings["enabled"])
             self.assertTrue(old_settings["cover"])
@@ -770,6 +817,7 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
 
             request.method = "POST"
             self.assertTrue(json.loads((await self.plugin.apng_cover()).body)["enabled"])
+            self.assertTrue(config.saved["apng_default_enabled"])
             default_apng = await self.execute(event, model, "cat")
             self.assertEqual(default_apng["apng_cover_id"], cover_id)
             self.assertIsInstance(
@@ -786,8 +834,52 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             request.json.return_value = {"image": ""}
             cleared = json.loads((await self.plugin.apng_cover()).body)
             self.assertEqual((cleared["cover"], cleared["enabled"]), ("", False))
+            self.assertFalse(config.saved["apng_default_enabled"])
             final = await self.execute(event, model, "cat")
             self.assertFalse(final["apng_cover_id"])
+
+    def test_apng_switch_migrates_legacy_state_only_for_unset_config(self):
+        from astrbot.core.config.astrbot_config import AstrBotConfig
+        from astrbot_plugin_nai_series.storage import APNG_COVER_KEY
+
+        root = Path(self.directory.name)
+        path = root / "plugin.json"
+        schema = json.loads(
+            (Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8")
+        )
+        cover_id = self.plugin.store.save_reference(APNG_COVER_KEY, png())
+        self.plugin.store.put(APNG_COVER_KEY, {"cover_id": cover_id, "enabled": True})
+        config = AstrBotConfig(str(path), schema=schema)
+        self.assertIsNone(config["apng_default_enabled"])
+        with patch("astrbot_plugin_nai_series.main.StarTools.get_data_dir", return_value=root):
+            behavior.NaiSeriesPlugin(MagicMock(), config)
+            reloaded = AstrBotConfig(str(path), schema=schema)
+            self.assertTrue(reloaded["apng_default_enabled"])
+            reloaded.save_config({"apng_default_enabled": False})
+            behavior.NaiSeriesPlugin(MagicMock(), reloaded)
+            self.assertFalse(reloaded["apng_default_enabled"])
+
+    async def test_apng_cover_removal_rolls_back_when_config_save_fails(self):
+        from astrbot_plugin_nai_series.storage import APNG_COVER_KEY
+
+        class FailingConfig(dict):
+            def save_config(self):
+                raise OSError("write failed")
+
+        self.plugin.config = FailingConfig(self.plugin.config, apng_default_enabled=True)
+        cover_id = self.plugin.store.save_reference(APNG_COVER_KEY, png())
+        self.plugin.store.put(APNG_COVER_KEY, cover_id)
+        request = SimpleNamespace(
+            username="alice", method="POST", json=AsyncMock(return_value={"image": ""})
+        )
+        with patch("astrbot_plugin_nai_series.main.web_request", request):
+            self.assertEqual((await self.plugin.apng_cover()).status_code, 500)
+            self.assertTrue(self.plugin.config["apng_default_enabled"])
+            self.assertEqual(self.plugin.store.apng_settings()[0], cover_id)
+            request.method = "GET"
+            current = json.loads((await self.plugin.apng_cover()).body)
+            self.assertTrue(current["enabled"])
+            self.assertTrue(current["cover"])
 
     async def test_restore_apng_from_attached_and_quoted_files(self):
         from astrbot.api.message_components import File, Image, Reply

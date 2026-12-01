@@ -47,7 +47,7 @@ function applySettings(result) {
 }
 
 export async function loadApngCover() {
-  if (loaded || busy) return;
+  if (busy) return;
   busy = true;
   status.textContent = '';
   renderCover();
