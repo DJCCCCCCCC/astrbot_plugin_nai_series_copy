@@ -7,7 +7,7 @@ def generation_args(text):
     flags = {}
     pattern = (
         r"(?:^|\s)--(raw|img2img|preset|model|size|steps|scale|count|"
-        r"strength|noise|image|route|ref|ref-strength|参考|角色|服装|生站|伪装|还原)(?=\s|$)"
+        r"strength|noise|image|route|ref|ref-strength|参考|角色|服装|生站|伪装|还原|反推)(?=\s|$)"
     )
     matches = list(re.finditer(pattern, text))
     if not matches:
@@ -22,7 +22,7 @@ def generation_args(text):
             raise ValueError("服装精准参考请使用 --ref 服装 序号，例如 --ref 服装 2")
         if key in flags:
             raise ValueError(f"重复参数 --{key}")
-        if key in ("raw", "img2img", "伪装", "还原"):
+        if key in ("raw", "img2img", "伪装", "还原", "反推"):
             if value:
                 raise ValueError(f"--{key} 不接受参数, 请把描述放在选项前")
             flags[key] = True

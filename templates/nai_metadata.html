@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NovelAI 图片元数据</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #30271e;
+      --muted: #695742;
+      --paper: #fffaf0;
+      --rule: #e4d5bc;
+      --line-height: 29px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: #eee4d4;
+      color: var(--ink);
+      font: 16px / 1.55 "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    }
+    main {
+      position: relative;
+      width: min(760px, 100%);
+      margin-inline: auto;
+      padding: 30px 32px 32px 42px;
+      background: var(--paper);
+      border: 1px solid #d6c6aa;
+      border-radius: 8px;
+    }
+    main::before {
+      content: "";
+      position: absolute;
+      inset: 0 auto 0 20px;
+      border-left: 1px solid #ddae9a;
+    }
+    main::after {
+      content: "";
+      position: absolute;
+      inset: 22px auto 22px 5px;
+      width: 10px;
+      background: radial-gradient(circle at 50% 15px, #eee4d4 0 3px, #ccb79a 3.5px 4.5px, transparent 5px)
+        center top / 10px 48px repeat-y;
+    }
+    header { padding-bottom: 15px; border-bottom: 2px solid #b39470; }
+    h1, h2 { margin: 0; line-height: 1.35; overflow-wrap: anywhere; }
+    h1 { font-size: 27px; letter-spacing: -0.02em; }
+    h2 { margin-bottom: 7px; font-size: 17px; color: var(--muted); }
+    section { margin-top: 18px; }
+    .prompt {
+      margin: 0;
+      font-size: 16px;
+      line-height: var(--line-height);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: repeating-linear-gradient(
+        to bottom,
+        transparent 0,
+        transparent calc(var(--line-height) - 1px),
+        var(--rule) calc(var(--line-height) - 1px),
+        var(--rule) var(--line-height)
+      );
+    }
+    dl { margin: 0; border-top: 1px solid var(--rule); }
+    dl div {
+      display: grid;
+      grid-template-columns: minmax(0, 26%) minmax(0, 1fr);
+      gap: 12px;
+      padding: 7px 0;
+      border-bottom: 1px solid var(--rule);
+    }
+    dt { color: var(--muted); font-weight: 600; overflow-wrap: anywhere; }
+    dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    @media (max-width: 480px) {
+      body { padding: 12px; }
+      main { padding: 22px 17px 23px 25px; }
+      main::before { left: 12px; }
+      main::after { left: 1px; }
+      h1 { font-size: 22px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>NovelAI 图片元数据</h1></header>
+    {% for heading, text in sections %}
+    <section>
+      <h2>{{ heading | e }}</h2>
+      <p class="prompt">{{ text | e }}</p>
+    </section>
+    {% endfor %}
+    {% if parameters %}
+    <section>
+      <h2>生成参数</h2>
+      <dl>
+        {% for label, value in parameters %}
+        <div>
+          <dt>{{ label | e }}</dt>
+          <dd>{{ value | e }}</dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </section>
+    {% endif %}
+  </main>
+</body>
+</html>

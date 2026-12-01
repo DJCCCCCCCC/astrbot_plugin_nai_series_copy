@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
 from astrbot.api.message_components import File, Image, Reply
-from astrbot_plugin_nai_series.references import resolve_apng_attachment
+from astrbot_plugin_nai_series.references import resolve_apng_attachment, resolve_image_attachment
 from PIL import Image as PillowImage
 
 
@@ -94,6 +94,8 @@ class ApngAttachmentTests(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaisesRegex(ValueError, "原文件"):
                 await resolve_apng_attachment(direct)
+            with self.assertRaisesRegex(ValueError, "原图"):
+                await resolve_image_attachment(direct)
             direct.bot.call_action.assert_not_awaited()
 
     async def test_non_png_download_is_rejected(self):
@@ -101,3 +103,30 @@ class ApngAttachmentTests(unittest.IsolatedAsyncioTestCase):
         with patch("astrbot_plugin_nai_series.references.download_image", return_value=b"bad"):
             with self.assertRaisesRegex(ValueError, "无法读取"):
                 await resolve_apng_attachment(direct)
+            with self.assertRaisesRegex(ValueError, "无法读取"):
+                await resolve_image_attachment(direct)
+
+    async def test_general_resolver_keeps_original_image_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for suffix, image_format in (("png", "PNG"), ("jpg", "JPEG"), ("webp", "WEBP")):
+                with self.subTest(image_format=image_format):
+                    path = Path(directory) / f"reference.{suffix}"
+                    PillowImage.new("RGB", (2, 2), "red").save(path, format=image_format)
+                    original = path.read_bytes()
+                    image = Image.fromBytes(original)
+                    file = File(name=path.name, file=path.as_uri())
+                    for message in (event([image]), event([Reply(id="123", chain=[file])])):
+                        self.assertEqual(await resolve_image_attachment(message), original)
+                        message.bot.call_action.assert_not_awaited()
+                    if image_format != "PNG":
+                        with self.assertRaisesRegex(ValueError, "PNG/APNG"):
+                            await resolve_apng_attachment(event([image]))
+
+    async def test_general_resolver_uses_protected_download_for_file_ids(self):
+        direct = event([], raw={"message": [{"type": "file", "data": {"file_id": "opaque-id"}}]})
+        direct.bot.call_action.return_value = {"url": "https://127.0.0.1/image"}
+        with patch("aiohttp.ClientSession") as session:
+            with self.assertRaisesRegex(ValueError, "无法读取"):
+                await resolve_image_attachment(direct)
+        direct.bot.call_action.assert_awaited_once_with("get_private_file_url", file_id="opaque-id")
+        session.assert_not_called()

@@ -23,6 +23,7 @@ from astrbot.core.platform.astrbot_message import MessageMember
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.star.filter.command import GreedyStr
+from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
 from .apng import APNG_COVER_LIMIT, encode_apng, normalize_apng_cover, restore_apng
 from .background import ACTIVE, LABELS, BackgroundQueue
@@ -39,6 +40,7 @@ from .models import (
     reference_strength_max,
     reference_types,
 )
+from .nai_metadata import read_nai_metadata
 from .providers import GenerationError, ProviderRouter
 from .references import (
     collect_images,
@@ -47,6 +49,7 @@ from .references import (
     qq_avatar_prompt,
     resolve_apng_attachment,
     resolve_image,
+    resolve_image_attachment,
     resolve_qq_avatars,
     vision_reference_size,
 )
@@ -736,7 +739,34 @@ class NaiSeriesPlugin(Star):
         if matched is False:
             raise RuntimeError("platform_unavailable")
 
-    async def _send_apng_file(self, umo: str, path: Path, name: str, self_id: str = ""):
+    async def _write_apng(self, image: bytes, cover_id: str, path: Path):
+        """Package an image using the stored cover and atomically save the file.
+
+        Args:
+            image: Original bytes of the image to package.
+            cover_id: Stored cover reference ID.
+            path: Destination for the packaged file.
+
+        Raises:
+            GenerationError: The image, cover or destination could not be used.
+        """
+        temp = path.with_suffix(".tmp")
+        try:
+            cover = await asyncio.to_thread(self.store.reference_path(cover_id).read_bytes)
+            apng = await asyncio.to_thread(encode_apng, image, cover)
+            await asyncio.to_thread(temp.write_bytes, apng)
+            temp.chmod(0o600)
+            temp.replace(path)
+        except ValueError as exc:
+            raise GenerationError(f"APNG 伪装失败：{exc}") from exc
+        except OSError as exc:
+            raise GenerationError("APNG 伪装失败，无法读取封面或保存文件") from exc
+        finally:
+            temp.unlink(missing_ok=True)
+
+    async def _send_apng_file(
+        self, umo: str, path: Path, name: str, self_id: str = "", *, queued: bool = True
+    ):
         """Send an APNG byte-for-byte through the conversation's file transport."""
         session = MessageSession.from_str(umo)
         lookup = getattr(self.context, "get_platform_inst", None)
@@ -769,7 +799,8 @@ class NaiSeriesPlugin(Star):
         except Exception as exc:
             code = getattr(exc, "retcode", None)
             detail = f"（OneBot {code}）" if type(code) is int else ""
-            raise GenerationError(f"QQ 文件上传失败{detail}，可用 /nai取图 取回 APNG") from exc
+            hint = "可用 /nai取图 取回 APNG" if queued else "可重新引用原图并重试"
+            raise GenerationError(f"QQ 文件上传失败{detail}，{hint}") from exc
 
     async def apng_cover(self):
         """Read or update global APNG settings from the authenticated dashboard."""
@@ -1457,18 +1488,8 @@ class NaiSeriesPlugin(Star):
             image = await asyncio.to_thread(self.store.image_path(job["id"]).read_bytes)
             apng_path = None
             if cover_id := job.get("apng_cover_id"):
-                try:
-                    cover = await asyncio.to_thread(self.store.reference_path(cover_id).read_bytes)
-                    apng = await asyncio.to_thread(encode_apng, image, cover)
-                    apng_path = self.store.apng_path(job["id"])
-                    temp = apng_path.with_suffix(".tmp")
-                    await asyncio.to_thread(temp.write_bytes, apng)
-                    temp.chmod(0o600)
-                    temp.replace(apng_path)
-                except ValueError as exc:
-                    raise GenerationError(f"APNG 伪装失败：{exc}") from exc
-                except OSError as exc:
-                    raise GenerationError("APNG 伪装失败，无法读取封面或保存文件") from exc
+                apng_path = self.store.apng_path(job["id"])
+                await self._write_apng(image, cover_id, apng_path)
             message = ""
             if job["request"].get("precise_reference_type"):
                 status = job.get("precise_reference_status", "unknown")
@@ -1537,6 +1558,48 @@ class NaiSeriesPlugin(Star):
                     pass
             raise
 
+    async def _nai_metadata_result(self, event: AstrMessageEvent, image: bytes):
+        """Build the chat result for an image's embedded NovelAI metadata.
+
+        Args:
+            event: Conversation requesting the metadata.
+            image: Original bytes of the attachment.
+
+        Returns:
+            The configured plain-text or rendered image result.
+
+        Raises:
+            ValueError: No readable NovelAI metadata is present.
+        """
+        metadata = await asyncio.to_thread(read_nai_metadata, image)
+        sections = [("正向提示词", metadata.prompt), ("负向提示词", metadata.negative_prompt)]
+        for index, (positive, negative) in enumerate(metadata.characters, start=1):
+            sections.extend(
+                [(f"角色 {index} 正向提示词", positive), (f"角色 {index} 负向提示词", negative)]
+            )
+        sections = [(label, value) for label, value in sections if value]
+        if self.config.get("metadata_as_image", True):
+            try:
+                path = await asyncio.wait_for(
+                    self.html_render(
+                        (TEMPLATE_DIR / "nai_metadata.html").read_text(encoding="utf-8"),
+                        {"sections": sections, "parameters": metadata.parameters},
+                        return_url=False,
+                        umo=event.unified_msg_origin,
+                    ),
+                    timeout=20,
+                )
+                return event.chain_result([Image.fromFileSystem(path)])
+            except Exception as exc:
+                logger.warning("[NaiSeries] metadata render failed: %s", type(exc).__name__)
+        parts = ["NovelAI 图片元数据", *(f"{label}\n{value}" for label, value in sections)]
+        if metadata.parameters:
+            parts.append(
+                "生成参数\n"
+                + "\n".join(f"{label}：{value}" for label, value in metadata.parameters)
+            )
+        return event.plain_result("\n\n".join(parts))
+
     async def _run(self, event, family, text, count_override=None, img2img=False):
         event.should_call_llm(True)
         try:
@@ -1556,6 +1619,54 @@ class NaiSeriesPlugin(Star):
                 except TimeoutError:
                     raise ValueError("读取 APNG 文件超时，请重新附上原文件") from None
                 yield event.chain_result([Image.fromBytes(image)])
+                return
+            inspect = flags.get("反推")
+            disguise = (
+                flags.get("伪装")
+                and not prompt
+                and not (flags.keys() - {"伪装", "image"})
+                and count_override is None
+                and not img2img
+            )
+            if inspect or disguise:
+                if inspect and (
+                    prompt
+                    or flags.keys() - {"反推", "image"}
+                    or count_override is not None
+                    or img2img
+                ):
+                    raise ValueError("反推请单独使用 --反推，多张附件时可加 --image 序号")
+                if disguise:
+                    cover_id, _ = self.store.apng_settings()
+                    if not cover_id or not self.store.reference_path(cover_id).is_file():
+                        raise ValueError("请先在工作区「APNG 伪装」中设置封面图")
+                try:
+                    async with asyncio.timeout(60):
+                        image = await resolve_image_attachment(event, flags.get("image"))
+                except TimeoutError:
+                    raise ValueError("读取图片超时，请重新附上原文件") from None
+                if inspect:
+                    yield await self._nai_metadata_result(event, image)
+                else:
+                    temp_dir = Path(get_astrbot_temp_path())
+                    temp_dir.mkdir(parents=True, exist_ok=True)
+                    path = temp_dir / f"nai-apng-{uuid.uuid4().hex}.png"
+                    await self._write_apng(image, cover_id, path)
+                    try:
+                        await self._send_apng_file(
+                            event.unified_msg_origin,
+                            path,
+                            path.name,
+                            str(event.get_self_id() or "")
+                            if event.get_platform_name() == "aiocqhttp"
+                            else "",
+                            queued=False,
+                        )
+                    except GenerationError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("[NaiSeries] APNG upload failed: %s", type(exc).__name__)
+                        raise GenerationError("APNG 文件发送失败，可重新引用原图并重试") from exc
                 return
             if img2img:
                 flags["img2img"] = True
@@ -2022,7 +2133,9 @@ class NaiSeriesPlugin(Star):
             "--strength 0.6 --noise 0.1; 多图用 --image 1 选择; --img2img 可强制要求参考图\n"
             "步数支持 1-28; /nai重绘 沿用上次参考图重新生成\n"
             "工作区的「APNG 伪装」可设置封面。工作区和插件配置均可开启默认伪装，也可用 --伪装 单次启用。\n"
+            "附上或引用已有图片后，发送 /nai5 --伪装 直接封装成 APNG。\n"
             "附上或引用 APNG 文件后，发送 --还原 即可提取普通 PNG。\n"
+            "附上或引用 NovelAI 原 PNG 后，发送 /nai5 --反推 查看提示词和生成参数。\n"
             "/nai排行 日|周|总: 查看生图排行榜，默认总榜\n"
             "单次锁定生图站: /nai5 描述 --生站 站点ID。省略时每次从首选站开始，明确未受理才切换。\n"
             "Nai系列生图\n/nai4 描述 或 /nai5 描述\n批量: /3nai4 描述 或 /3nai5 描述\n选项放描述后: --count 3 --preset 名称 --raw --size 832x1216 --steps 23 --scale 5 --model 完整模型名\n/预设 nai4|nai5 名称 (none 关闭预设)\n/nai预设 [nai4|nai5] [页码]: 查看图册, 不产生生图费用\n/nai预设展示 [nai4|nai5] 名称 + 附图/引用图: 设置展示图(管理员)\n/nai预设试画 [nai4|nai5] 名称: 生成并保存样图(付费, 管理员)\n/nai模型 完整名 + /nai生图 描述\n/nai状态 /nai重绘 /nai任务\n/nai取消 [任务编号]: 取消自己当前会话的任务\n/nai取图 任务编号: 重新发送已保存图片, 不重新生图\n设置按当前用户和会话分别保存, 两模型预设互不影响."

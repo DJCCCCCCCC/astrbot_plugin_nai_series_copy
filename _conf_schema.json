@@ -157,6 +157,7 @@
   "show_translated_prompt": {"description": "指令生图时显示翻译", "type": "bool", "default": false},
   "ranking_as_image": {"description": "排行榜使用图片发送", "type": "bool", "default": true},
   "translation_as_image": {"description": "长翻译使用图片发送", "type": "bool", "default": true},
+  "metadata_as_image": {"description": "反推结果使用图片发送", "type": "bool", "default": true, "hint": "关闭后以文字发送提示词和生成参数。"},
   "translation_image_threshold": {"description": "翻译转图片的字符阈值", "type": "int", "default": 300, "hint": "翻译超过此字符数时转为图片；需要开启翻译展示及长翻译图片开关。"},
   "enable_llm_tool": {"description": "允许聊天调用生图", "type": "bool", "default": false},
   "llm_model": {"description": "聊天生图模型", "type": "string", "options": ["nai4", "nai5"], "hint": "nai4 为 NAI 4.5, nai5 为 NAI 5. 仅影响聊天调用.", "default": "nai5"},

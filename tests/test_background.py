@@ -911,6 +911,100 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.store.jobs(), [])
         self.plugin.router.generate.assert_not_awaited()
 
+    async def test_disguise_quoted_jpeg_uploads_apng_without_creating_job(self):
+        from astrbot.api.message_components import File, Reply
+        from astrbot_plugin_nai_series.apng import restore_apng
+        from astrbot_plugin_nai_series.storage import APNG_COVER_KEY
+        from PIL import Image
+
+        self.plugin.config["apng_default_enabled"] = False
+        folder = Path(self.directory.name)
+        source = folder / "picture.jpg"
+        Image.new("RGB", (64, 64), "orange").save(source, format="JPEG")
+        cover = io.BytesIO()
+        Image.new("RGB", (64, 64), "blue").save(cover, format="PNG")
+        cover_id = self.plugin.store.save_reference(APNG_COVER_KEY, cover.getvalue())
+        self.plugin.store.put(APNG_COVER_KEY, cover_id)
+
+        api = SimpleNamespace(call_action=AsyncMock())
+        platform = SimpleNamespace(
+            meta=lambda: SimpleNamespace(name="aiocqhttp"), get_client=lambda: api
+        )
+        self.plugin.context.get_platform_inst = MagicMock(return_value=platform)
+        event = Event()
+        event.get_platform_name = lambda: "aiocqhttp"
+        event.get_self_id = lambda: "987"
+        event.unified_msg_origin = "qq-adapter:GroupMessage:member_123"
+        event.message_obj = SimpleNamespace(raw_message=None)
+        event.get_messages = lambda: [
+            Reply(id="123", chain=[File(name="picture.jpg", file=str(source))])
+        ]
+        with patch(
+            "astrbot_plugin_nai_series.main.get_astrbot_temp_path",
+            return_value=str(folder),
+        ):
+            self.assertEqual([item async for item in self.plugin.cmd_nai5(event, "--伪装")], [])
+        args, params = api.call_action.await_args
+        self.assertEqual(args, ("upload_group_file",))
+        self.assertEqual(params["group_id"], 123)
+        self.assertEqual(params["self_id"], 987)
+        data = base64.b64decode(params["file"].removeprefix("base64://"), validate=True)
+        with Image.open(io.BytesIO(data)) as packaged:
+            self.assertTrue(packaged.default_image)
+            self.assertEqual(packaged.convert("RGB").getpixel((32, 32)), (0, 0, 255))
+        with (
+            Image.open(source) as original,
+            Image.open(io.BytesIO(restore_apng(data))) as restored,
+        ):
+            self.assertEqual(restored.convert("RGB").tobytes(), original.tobytes())
+        self.assertEqual(self.plugin.store.jobs(), [])
+        self.plugin.router.generate.assert_not_awaited()
+
+    async def test_inspect_quoted_nai_image_renders_or_returns_metadata_text(self):
+        from astrbot.api.message_components import File, Image, Reply
+        from PIL import Image as PILImage
+        from PIL.PngImagePlugin import PngInfo
+
+        source = Path(self.directory.name) / "novelai.png"
+        info = PngInfo()
+        info.add_text("Software", "NovelAI")
+        info.add_text(
+            "Comment",
+            json.dumps({"prompt": "<cat>", "uc": "blurry", "steps": 23, "seed": 123}),
+        )
+        PILImage.new("RGB", (64, 64), "orange").save(source, pnginfo=info)
+        event = Event()
+        event.message_obj = SimpleNamespace(raw_message=None)
+        event.get_messages = lambda: [
+            Reply(id="123", chain=[File(name="novelai.png", file=str(source))])
+        ]
+        self.plugin.html_render = AsyncMock(return_value=str(source))
+        items = [item async for item in self.plugin.cmd_nai5(event, "--反推")]
+        self.assertEqual(len(items), 1)
+        self.assertIsInstance(items[0][0], Image)
+        args, kwargs = self.plugin.html_render.await_args
+        self.assertIn("NovelAI 图片元数据", args[0])
+        self.assertEqual(args[1]["sections"], [("正向提示词", "<cat>"), ("负向提示词", "blurry")])
+        self.assertEqual(kwargs, {"return_url": False, "umo": event.unified_msg_origin})
+
+        self.plugin.html_render.reset_mock()
+        self.plugin.config["metadata_as_image"] = False
+        (message,) = [item async for item in self.plugin.cmd_nai5(event, "--反推")]
+        self.assertIn("正向提示词\n<cat>", message)
+        self.assertIn("负向提示词\nblurry", message)
+        self.assertIn("生成参数", message)
+        self.assertIn("123", message)
+        self.plugin.html_render.assert_not_awaited()
+
+        self.plugin.config["metadata_as_image"] = True
+        self.plugin.html_render.side_effect = RuntimeError("unavailable")
+        self.assertEqual([item async for item in self.plugin.cmd_nai5(event, "--反推")], [message])
+        PILImage.new("RGB", (64, 64), "orange").save(source)
+        (missing,) = [item async for item in self.plugin.cmd_nai5(event, "--反推")]
+        self.assertIn("NovelAI", missing)
+        self.assertEqual(self.plugin.store.jobs(), [])
+        self.plugin.router.generate.assert_not_awaited()
+
     async def test_ranking_periods_and_image_setting(self):
         event = Event()
         self.plugin.config["send_text_as_image"] = False

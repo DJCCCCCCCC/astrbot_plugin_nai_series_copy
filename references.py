@@ -126,11 +126,11 @@ def _data(value):
     return vars(value) if hasattr(value, "__dict__") else {}
 
 
-def _apng_refs(value, kind, body):
+def _attachment_refs(value, kind, body, file_suffixes):
     refs = []
     if kind == "file":
         name = body.get("file_name") or body.get("name") or body.get("file")
-        if isinstance(name, str) and Path(name).suffix.lower() not in ("", ".png", ".apng"):
+        if isinstance(name, str) and Path(name).suffix.lower() not in ("", *file_suffixes):
             return ()
     for key in ("url", "file_url") if kind == "file" else ("url", "file"):
         ref = body.get(key)
@@ -156,13 +156,13 @@ def _apng_refs(value, kind, body):
     return tuple(dict.fromkeys(refs))
 
 
-def _scan(value, depth=0, *, apng=False):
+def _scan(value, depth=0, *, file_suffixes=()):
     """Keep each image's URL/file alternatives together; never inspect text URLs."""
     images, replies, forwards = [], [], []
     if depth > 6:
         raise ValueError("参考消息嵌套过深")
     if isinstance(value, str):
-        if apng:
+        if file_suffixes:
             return images, replies, forwards
         for kind, fields in re.findall(r"\[CQ:(image|reply|forward),([^\]]+)\]", value):
             values = {}
@@ -183,7 +183,7 @@ def _scan(value, depth=0, *, apng=False):
         if len(value) > 100:
             raise ValueError("参考消息过长")
         for item in value:
-            nested = _scan(item, depth + 1, apng=apng)
+            nested = _scan(item, depth + 1, file_suffixes=file_suffixes)
             images.extend(nested[0])
             replies.extend(nested[1])
             forwards.extend(nested[2])
@@ -191,8 +191,8 @@ def _scan(value, depth=0, *, apng=False):
         item = _data(value)
         kind = str(item.get("type", "")).lower().split(".")[-1]
         body = item.get("data") if isinstance(item.get("data"), dict) else item
-        if apng and kind in ("image", "file"):
-            refs = _apng_refs(value, kind, body)
+        if file_suffixes and kind in ("image", "file"):
+            refs = _attachment_refs(value, kind, body, file_suffixes)
             if refs:
                 images.append(refs)
         elif kind == "image":
@@ -204,17 +204,17 @@ def _scan(value, depth=0, *, apng=False):
         elif kind == "reply":
             embedded = (
                 value.chain
-                if apng and isinstance(value, Reply)
+                if file_suffixes and isinstance(value, Reply)
                 else body.get("chain") or item.get("chain")
             )
             replies.append((body.get("id"), embedded))
         elif kind == "forward":
-            if not apng and body.get("id"):
+            if not file_suffixes and body.get("id"):
                 forwards.append(str(body["id"]))
-        elif not apng or not kind:
+        elif not file_suffixes or not kind:
             for key in ("message", "messages", "content", "chain"):
                 if key in body:
-                    nested = _scan(body[key], depth + 1, apng=apng)
+                    nested = _scan(body[key], depth + 1, file_suffixes=file_suffixes)
                     images.extend(nested[0])
                     replies.extend(nested[1])
                     forwards.extend(nested[2])
@@ -239,16 +239,16 @@ async def _action(event, action, **params):
     return {}
 
 
-async def _expand(event, scanned, strict=False, *, apng=False):
+async def _expand(event, scanned, strict=False, *, file_suffixes=()):
     images, replies, forwards = scanned
     result = list(images)
     for message_id, embedded in replies:
-        nested = _scan(embedded, apng=apng)[0] if embedded else []
+        nested = _scan(embedded, file_suffixes=file_suffixes)[0] if embedded else []
         if not nested and message_id is not None:
             payload = await _action(event, "get_msg", message_id=message_id)
             if strict and not payload:
                 raise ValueError("引用消息读取失败, 请重新引用或直接附图")
-            nested, _, nested_forwards = _scan(payload, apng=apng)
+            nested, _, nested_forwards = _scan(payload, file_suffixes=file_suffixes)
             forwards.extend(nested_forwards)
         result.extend(nested)
     if len(forwards) > 4:
@@ -339,21 +339,27 @@ async def resolve_qq_avatars(ids):
     return tuple(results)
 
 
-async def collect_images(event, *, strict=False, fetch_current=True, reply_only=False, apng=False):
+async def collect_images(
+    event, *, strict=False, fetch_current=True, reply_only=False, file_suffixes=()
+):
     message = getattr(event, "message_obj", None)
     getter = getattr(event, "get_messages", None)
     chain = getter() if callable(getter) else getattr(message, "message", [])
-    current = _scan(chain, apng=apng)
-    raw = _scan(getattr(message, "raw_message", None), apng=apng)
+    current = _scan(chain, file_suffixes=file_suffixes)
+    raw = _scan(getattr(message, "raw_message", None), file_suffixes=file_suffixes)
     # Prefer original platform references when another plugin replaced temp paths.
     embedded = {str(key): chain for key, chain in current[1] if chain}
     replies = [(key, chain or embedded.get(str(key))) for key, chain in (raw[1] or current[1])]
-    attached = current[0] if apng and len(current[0]) >= len(raw[0]) else raw[0] or current[0]
+    attached = (
+        current[0] if file_suffixes and len(current[0]) >= len(raw[0]) else raw[0] or current[0]
+    )
     combined = ([], replies, []) if reply_only else (attached, replies, raw[2] or current[2])
-    result = await _expand(event, combined, strict=strict, apng=apng)
+    result = await _expand(event, combined, strict=strict, file_suffixes=file_suffixes)
     if fetch_current and not result and getattr(message, "message_id", None):
         fetched = await _action(event, "get_msg", message_id=message.message_id)
-        result = await _expand(event, _scan(fetched, apng=apng), apng=apng)
+        result = await _expand(
+            event, _scan(fetched, file_suffixes=file_suffixes), file_suffixes=file_suffixes
+        )
     unique, seen = [], set()
     for refs in result:
         if seen.intersection(refs):
@@ -401,7 +407,7 @@ async def _read_reference(event, ref, resolve=True):
     raise ValueError("参考图已失效, 请重新发图或引用原图消息")
 
 
-async def _read_apng_ref(event, kind, ref):
+async def _read_attachment_ref(event, kind, ref):
     if kind == "local":
         return await asyncio.to_thread(_read_file, ref)
     if kind == "remote":
@@ -440,10 +446,32 @@ async def resolve_apng_attachment(event, index=None) -> bytes:
     Raises:
         ValueError: The attachment selection is invalid or no PNG can be read.
     """
+    return await _resolve_attachment(event, index, png_only=True)
+
+
+async def resolve_image_attachment(event, index=None) -> bytes:
+    """Read the original bytes of an attached or directly quoted image.
+
+    Args:
+        event: The command event with attached or directly quoted files or images.
+        index: Optional one-based index in the combined attachment order.
+
+    Returns:
+        Original bounded PNG, JPEG, or WebP bytes.
+
+    Raises:
+        ValueError: The attachment selection is invalid or no image can be read.
+    """
+    return await _resolve_attachment(event, index, png_only=False)
+
+
+async def _resolve_attachment(event, index, *, png_only: bool) -> bytes:
+    file_suffixes = (".png", ".apng") if png_only else (".png", ".apng", ".jpg", ".jpeg", ".webp")
+    label = "PNG/APNG 原文件" if png_only else "PNG、JPEG 或 WebP 原图"
     async with asyncio.timeout(60):
-        candidates = await collect_images(event, apng=True)
+        candidates = await collect_images(event, file_suffixes=file_suffixes)
         if not candidates:
-            raise ValueError("请在同一条消息附上 PNG/APNG 原文件，或直接引用原文件消息")
+            raise ValueError(f"请在同一条消息附上 {label}，或直接引用原文件消息")
         if index is None and len(candidates) != 1:
             raise ValueError(f"找到 {len(candidates)} 个附件，请用 --image 序号选择")
         selected = str(index) if index is not None else "1"
@@ -451,12 +479,18 @@ async def resolve_apng_attachment(event, index=None) -> bytes:
             raise ValueError("附件序号超出范围，从 1 开始")
         for kind, ref in candidates[int(selected) - 1]:
             try:
-                data = await _read_apng_ref(event, kind, ref)
-                if len(data) <= LIMIT and data.startswith(b"\x89PNG\r\n\x1a\n"):
-                    return data
+                data = await _read_attachment_ref(event, kind, ref)
+                if len(data) > LIMIT:
+                    continue
+                if png_only:
+                    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                        continue
+                else:
+                    await asyncio.to_thread(_validate_image, data)
+                return data
             except (ValueError, OSError, GenerationError, aiohttp.ClientError, TimeoutError):
                 continue
-        raise ValueError("无法读取 PNG/APNG 原文件，请重新发送附件")
+        raise ValueError(f"无法读取 {label}，请重新发送附件")
 
 
 def vision_reference_size(data: bytes) -> str:
