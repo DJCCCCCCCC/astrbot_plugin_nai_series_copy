@@ -832,7 +832,7 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
 
         self.plugin.config["enable_llm_tool"] = True
         event = message_event([image_segment()])
-        generate, edit = make_tools(self.plugin)
+        generate, edit = (tool for tool in make_tools(self.plugin) if tool.name.endswith("_image"))
         self.assertIn("image_index", generate.parameters["properties"])
         context = SimpleNamespace(context=SimpleNamespace(event=event))
         await asyncio.gather(
@@ -852,6 +852,112 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已提交", str(result))
         await self.finish()
         self.assertEqual(self.plugin.router.generate.call_args.args[0].action, "img2img")
+
+    async def test_generate_tool_routes_descriptive_and_precise_images_independently(self):
+        from astrbot_plugin_nai_series.tools import make_tools
+        from PIL import Image
+
+        self.plugin.config["enable_llm_tool"] = True
+        self.plugin.translator.enabled = True
+        self.plugin.translator.translate = AsyncMock(return_value="translated scene")
+        self.plugin.router.precise_reference_routes = ["test"]
+        generate = make_tools(self.plugin)[0]
+        blue = io.BytesIO()
+        Image.new("RGB", (64, 64), "blue").save(blue, format="PNG")
+        attachments = [image_segment(), image_segment(blue.getvalue())]
+        cases = (
+            ({"reference_mode": "describe"}, 1, "orange", ""),
+            ({"reference_mode": "describe", "image_index": 2}, 2, "blue", ""),
+            (
+                {"reference_mode": "precise", "reference_type": "角色", "image_index": 2},
+                2,
+                "",
+                "character",
+            ),
+            (
+                {"reference_mode": "precise", "reference_type": "风格", "reference_index": 2},
+                2,
+                "",
+                "style",
+            ),
+            (
+                {
+                    "reference_mode": "precise",
+                    "reference_type": "服装",
+                    "image_index": 1,
+                    "reference_index": 2,
+                },
+                2,
+                "orange",
+                "costume",
+            ),
+        )
+        for options, number, visual, precise in cases:
+            with self.subTest(options=options):
+                self.plugin.translator.translate.reset_mock()
+                self.plugin.router.generate.reset_mock()
+                event = message_event(attachments[:number])
+                await generate.call(
+                    SimpleNamespace(context=SimpleNamespace(event=event)),
+                    prompt="running cat",
+                    **options,
+                )
+                await self.finish()
+                self.plugin.router.generate.assert_awaited_once()
+                request = self.plugin.router.generate.await_args.args[0]
+                self.assertEqual(request.action, "generate")
+                self.assertFalse(request.image)
+                self.assertEqual(request.precise_reference_type, precise)
+                self.assertEqual(request.prompt, "style5, translated scene")
+                args, kwargs = self.plugin.translator.translate.await_args
+                self.assertEqual(args[0], "running cat")
+                if visual:
+                    with Image.open(io.BytesIO(kwargs["image"])) as image:
+                        self.assertEqual(
+                            image.convert("RGB").getpixel((0, 0)),
+                            (255, 165, 0) if visual == "orange" else (0, 0, 255),
+                        )
+                else:
+                    self.assertFalse(kwargs.get("image"))
+                if precise:
+                    with Image.open(
+                        io.BytesIO(base64.b64decode(request.precise_reference_image))
+                    ) as image:
+                        self.assertEqual(image.convert("RGB").getpixel((0, 0)), (0, 0, 255))
+
+    async def test_tool_bad_reference_combinations_never_enqueue(self):
+        from astrbot_plugin_nai_series.tools import make_tools
+
+        self.plugin.config["enable_llm_tool"] = True
+        self.plugin.router.precise_reference_routes = ["test"]
+        self.plugin.translator.enabled = True
+        self.plugin.translator.translate = AsyncMock()
+        generate, edit = (tool for tool in make_tools(self.plugin) if tool.name.endswith("_image"))
+        for tool, options in (
+            (generate, {"reference_mode": "describe"}),
+            (generate, {"reference_mode": "precise", "image_index": 1}),
+            (
+                generate,
+                {
+                    "reference_mode": "precise",
+                    "reference_type": "角色",
+                    "image_index": 1,
+                    "reference_index": 1,
+                },
+            ),
+            (generate, {"reference_mode": "img2img", "reference_type": "服装"}),
+            (edit, {"reference_mode": "describe", "image_index": 1}),
+        ):
+            with self.subTest(tool=tool.name, options=options):
+                # Distinct message references must not collapse into one image.
+                event = message_event([image_segment(), image_segment(b"second file")])
+                await tool.call(
+                    SimpleNamespace(context=SimpleNamespace(event=event)), prompt="cat", **options
+                )
+                self.assertTrue(event.get_extra("_nai_rejected"))
+        self.assertEqual(self.plugin.store.jobs(), [])
+        self.plugin.router.generate.assert_not_awaited()
+        self.plugin.translator.translate.assert_not_awaited()
 
     async def test_edit_tool_preserves_preset_and_deduplicates(self):
         from astrbot_plugin_nai_series.tools import make_tools

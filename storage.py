@@ -29,6 +29,11 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS usage (job_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL)"
             )
             db.execute("CREATE INDEX IF NOT EXISTS usage_user_day ON usage(user_id, day)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS personal_characters ("
+                "role_key TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, "
+                "prompt TEXT NOT NULL, PRIMARY KEY (role_key, owner))"
+            )
         self.database.chmod(0o600)
 
     @contextmanager

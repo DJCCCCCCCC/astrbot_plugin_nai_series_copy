@@ -15,6 +15,35 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     asyncTearDown = behavior.PluginTests.asyncTearDown
     finish = behavior.PluginTests.finish
 
+    async def test_library_only_turn_can_answer_and_completion_disables_library_tools(self):
+        from astrbot.core.agent.tool import ToolSet
+        from astrbot.core.message.message_event_result import MessageEventResult, ResultContentType
+        from astrbot_plugin_nai_series.tools import make_tools
+
+        self.plugin.config["enable_llm_tool"] = True
+        event = Event()
+        context = SimpleNamespace(context=SimpleNamespace(event=event))
+        tools = ToolSet(tools=make_tools(self.plugin))
+        request = SimpleNamespace(func_tool=tools, system_prompt="")
+        await self.plugin.silence_tool_status(event, request)
+        lookup = tools.get_tool("nai_list_options")
+        await self.plugin.before_tool(event, lookup, {})
+        options = await lookup.call(context)
+        self.assertIn("nai5", options)
+        await self.plugin.agent_done(event, None, None)
+        event.result = (
+            MessageEventResult()
+            .message("可使用预设 B")
+            .set_result_content_type(ResultContentType.LLM_RESULT)
+        )
+        await self.plugin.silence_tool_reply(event)
+        self.assertEqual(event.result.chain[0].text, "可使用预设 B")
+        self.assertFalse(self.plugin.store.jobs())
+
+        event.set_extra("_nai_completion", True)
+        await self.plugin.silence_tool_status(event, request)
+        self.assertTrue(tools.empty())
+
     async def test_real_agent_silent_background_nonstream_and_stream(self):
         from astrbot.core.agent.hooks import BaseAgentRunHooks
         from astrbot.core.agent.run_context import ContextWrapper
@@ -31,9 +60,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         plugin.config["enable_llm_tool"] = True
 
         class ProviderStub(Provider):
-            def __init__(self):
+            def __init__(self, calls):
                 super().__init__({}, {})
+                self.sequence = calls
                 self.calls = 0
+                self.silent_before_call = []
 
             def get_current_key(self):
                 return "test"
@@ -45,13 +76,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 return ["test"]
 
             async def text_chat(self, **kwargs):
+                name, args = self.sequence[self.calls]
+                self.silent_before_call.append(bool(event.get_extra("_nai_silent")))
                 self.calls += 1
                 return LLMResponse(
                     role="assistant",
                     completion_text="正在画, 稍等.",
-                    tools_call_name=["nai5_generate_image"],
-                    tools_call_args=[{"prompt": "cat"}],
-                    tools_call_ids=["nai-test"],
+                    tools_call_name=[name],
+                    tools_call_args=[args],
+                    tools_call_ids=[f"nai-test-{self.calls}"],
                 )
 
             async def text_chat_stream(self, **kwargs):
@@ -69,10 +102,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await plugin.agent_done(context.context.event, context, response)
 
         for streaming in [False, True]:
-            for status in [False, True]:
-                with self.subTest(streaming=streaming, status=status):
+            for status, use_library in ((False, False), (True, False), (True, True)):
+                with self.subTest(streaming=streaming, status=status, use_library=use_library):
                     event = Event()
                     event.trace = MagicMock()
+                    event.is_admin = lambda: False
                     event.is_stopped = lambda: False
                     event.get_platform_name = lambda: "aiocqhttp"
                     event.get_platform_id = lambda: "QQ"
@@ -94,7 +128,22 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                         return [GeneratedImage(png())], "test"
 
                     plugin.router.generate.side_effect = generate
-                    provider = ProviderStub()
+                    role_id = "stream-cat" if streaming else "cat"
+                    calls = []
+                    options = {"prompt": "cat"}
+                    if use_library:
+                        calls.extend(
+                            (
+                                ("nai_list_options", {}),
+                                (
+                                    "nai_save_character",
+                                    {"character_id": role_id, "description": "white paws"},
+                                ),
+                            )
+                        )
+                        options["character_id"] = role_id
+                    calls.append(("nai5_generate_image", options))
+                    provider = ProviderStub(calls)
                     runner = ToolLoopAgentRunner()
                     await runner.reset(
                         provider=provider,
@@ -116,8 +165,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                             if event.get_result():
                                 await event.send(event.get_result())
                     self.assertTrue(runner.done())
-                    self.assertEqual(provider.calls, 1)
+                    self.assertEqual(provider.calls, len(calls))
+                    self.assertEqual(provider.silent_before_call, [False] * len(calls))
                     self.assertFalse(event.messages)
                     self.assertEqual(plugin.pending, 1)
                     gate.set()
                     await self.finish()
+                    actual = plugin.router.generate.await_args.args[0]
+                    self.assertEqual(
+                        actual.character_prompts, ("white paws",) if use_library else ()
+                    )

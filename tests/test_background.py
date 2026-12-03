@@ -1224,16 +1224,14 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         await self.finish()
         self.assertEqual(self.plugin.router.generate.await_count, 1)
 
-    async def test_fixed_tool_presets_ignore_session_and_model_arguments(self):
+    async def test_tool_default_presets_are_independent_of_session_choice(self):
         self.plugin.config.update(enable_llm_tool=True, llm_preset_nai4="A", llm_preset_nai5="B")
         event = Event()
         self.plugin._choose(event, "nai4", "none")
         self.plugin._choose(event, "nai5", "none")
         for family, expected in (("nai4", "style4"), ("nai5", "style5")):
             self.plugin.config["llm_model"] = family
-            await self.plugin.generate_as_tool(
-                event, family, {"prompt": "cat", "preset": "nonexistent preset"}
-            )
+            await self.plugin.generate_as_tool(event, family, {"prompt": "cat"})
             await self.finish()
             request = self.plugin.router.generate.call_args.args[0]
             self.assertEqual(request.prompt, f"{expected}, cat")
@@ -1253,7 +1251,7 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.config.update(enable_llm_tool=True, llm_preset_nai5="none")
         event = Event()
         self.plugin._choose(event, "nai5", "B")
-        await self.plugin.generate_as_tool(event, "nai5", {"prompt": "cat", "preset": "B"})
+        await self.plugin.generate_as_tool(event, "nai5", {"prompt": "cat"})
         await self.finish()
         self.assertEqual(self.plugin.router.generate.call_args.args[0].prompt, "cat")
 
@@ -1268,13 +1266,54 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.store.jobs(), [])
         self.plugin.router.generate.assert_not_awaited()
 
-    async def test_ignored_preset_argument_does_not_bypass_deduplication(self):
-        self.plugin.config.update(enable_llm_tool=True, llm_preset_nai5="B")
+    async def test_explicit_tool_preset_bypasses_invalid_default_and_applies_options(self):
+        self.plugin.config.update(
+            enable_llm_tool=True,
+            llm_preset_nai5="missing",
+            daily_user_limit=2,
+            character_references=[{"id": "meow", "prompt": "white paws"}],
+        )
         event = Event()
-        for name in ("B", "wrong", ""):
-            await self.plugin.generate_as_tool(event, "nai5", {"prompt": "cat", "preset": name})
+        event.is_admin = lambda: False
+        options = {
+            "prompt": "cat",
+            "preset": "B",
+            "size": "横图",
+            "steps": 12,
+            "scale": 4.5,
+            "count": 2,
+            "character_id": "meow",
+        }
+        from astrbot_plugin_nai_series.tools import make_tools
+
+        tool = make_tools(self.plugin)[0]
+        context = SimpleNamespace(context=SimpleNamespace(event=event))
+        for _ in range(2):
+            await tool.call(context, **options)
         await self.finish()
-        self.assertEqual(self.plugin.router.generate.await_count, 1)
+        self.assertEqual(self.plugin.router.generate.await_count, 2)
+        for call in self.plugin.router.generate.await_args_list:
+            request = call.args[0]
+            self.assertEqual((request.prompt, request.negative_prompt), ("style5, cat", "bad5"))
+            self.assertEqual(
+                (request.width, request.height, request.steps, request.scale), (1216, 832, 12, 4.5)
+            )
+            self.assertEqual(request.character_prompts, ("white paws",))
+        other = Event()
+        other.is_admin = lambda: False
+        await tool.call(SimpleNamespace(context=SimpleNamespace(event=other)), **options)
+        await self.finish()
+        self.assertTrue(other.get_extra("_nai_rejected"))
+        self.assertEqual(self.plugin.router.generate.await_count, 2)
+
+    async def test_invalid_explicit_tool_preset_rejects_before_submission(self):
+        self.plugin.config.update(enable_llm_tool=True, llm_preset_nai5="B")
+        for preset in ("missing", "A"):
+            event = Event()
+            await self.plugin.generate_as_tool(event, "nai5", {"prompt": "cat", "preset": preset})
+            self.assertTrue(event.get_extra("_nai_rejected"))
+        self.assertFalse(self.plugin.store.jobs())
+        self.plugin.router.generate.assert_not_awaited()
 
     async def test_rejection_is_visible_once_without_paid_request(self):
         self.plugin.config.update(enable_llm_tool=True, llm_preset_nai5="missing")
@@ -1293,7 +1332,8 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             enable_llm_tool=True, llm_model="nai4", model_nai4="nai-diffusion-4-5-curated"
         )
         self.assertEqual(
-            [t.name for t in make_tools(self.plugin)], ["nai4_generate_image", "nai4_edit_image"]
+            [t.name for t in make_tools(self.plugin) if t.name.endswith("_image")],
+            ["nai4_generate_image", "nai4_edit_image"],
         )
         event = Event()
         await self.plugin.generate_as_tool(event, "nai5", {"prompt": "cat", "model": "nai5"})
@@ -1312,10 +1352,29 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             self.plugin.config["llm_model"] = family
             tools = make_tools(self.plugin)
             self.assertEqual(
-                [t.name for t in tools], [family + "_generate_image", family + "_edit_image"]
+                {t.name for t in tools},
+                {
+                    family + "_generate_image",
+                    family + "_edit_image",
+                    "nai_list_options",
+                    "nai_save_character",
+                },
             )
             self.assertNotIn("model", tools[0].parameters["properties"])
-            self.assertNotIn("preset", tools[0].parameters["properties"])
+            self.assertTrue(
+                {
+                    "preset",
+                    "size",
+                    "character_id",
+                    "reference_mode",
+                    "image_index",
+                    "reference_index",
+                    "reference_type",
+                    "steps",
+                    "scale",
+                }
+                <= tools[0].parameters["properties"].keys()
+            )
         self.plugin.config["llm_model"] = "invalid"
         with self.assertRaisesRegex(ValueError, "聊天生图模型"):
             make_tools(self.plugin)
@@ -1336,7 +1395,9 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
 
         self.plugin.config["batch_max_count"] = 4
         for tool in make_tools(self.plugin):
-            self.assertNotIn("preset", tool.parameters["properties"])
+            if not tool.name.endswith("_image"):
+                continue
+            self.assertIn("preset", tool.parameters["properties"])
             self.assertIn("英文 Danbooru", tool.description)
             self.assertIn("数量、位置、否定", tool.description)
             self.assertIn("画师串和负面词由插件", tool.description)

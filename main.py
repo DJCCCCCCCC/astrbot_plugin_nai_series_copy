@@ -29,6 +29,7 @@ from .apng import APNG_COVER_LIMIT, encode_apng, normalize_apng_cover, restore_a
 from .background import ACTIVE, LABELS, BackgroundQueue
 from .commands import generation_args, resolve_size
 from .gallery import render_gallery, save_preview
+from .llm_library import character_prompt, list_options, save_character
 from .models import (
     GenerationRequest,
     Preset,
@@ -60,6 +61,7 @@ from .translator import PromptTranslator, split_avatar_prompt, split_translated_
 NAI_TOOLS = tuple(
     f"{family}_{mode}_image" for family in ("nai4", "nai5") for mode in ("generate", "edit")
 )
+NAI_LIBRARY_TOOLS = ("nai_list_options", "nai_save_character")
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 TRANSLATION_IMAGE_THRESHOLD = 300
 CANVAS_REFERENCE_LIMIT = 8 * 1024 * 1024
@@ -187,7 +189,7 @@ class NaiSeriesPlugin(Star):
     async def silence_tool_status(self, event: AstrMessageEvent, req):
         if event.get_extra("_nai_completion", False):
             if req.func_tool:
-                for name in NAI_TOOLS:
+                for name in (*NAI_TOOLS, *NAI_LIBRARY_TOOLS):
                     req.func_tool.remove_tool(name)
             return
         recent = self.store.jobs(self._key(event), limit=4, origin="tool")
@@ -206,8 +208,10 @@ class NaiSeriesPlugin(Star):
             return
         req.system_prompt = (
             (req.system_prompt or "")
-            + f"\n用户要求 NAI 生图时直接调用 {self._llm_family()}_generate_image, "
-            "模型和预设由管理员配置决定, 不自行切换. 不输出开场白或进度; 图片完成后会在原会话自然接话."
+            + f"\n用户要求 NAI 生图时使用 {self._llm_family()} 的生图工具。需要选择预设或角色时，"
+            "可先调用 nai_list_options 查询。用户让你设计、保存角色时，可自行编写外观描述并调用 "
+            "nai_save_character。先等保存成功，再用返回的角色 ID 生图。只要求管理角色时直接答复。"
+            "按本次要求选择尺寸和参考方式，未指定的预设用聊天默认值。每个生图请求只提交一次。"
         )
         if event.get_extra("_nai_send_guard"):
             return
@@ -216,7 +220,7 @@ class NaiSeriesPlugin(Star):
         async def guarded_send(message):
             if getattr(message, "type", None) == "tool_call":
                 content = str(getattr(message, "chain", ""))
-                if any(name in content for name in NAI_TOOLS):
+                if any(name in content for name in (*NAI_TOOLS, *NAI_LIBRARY_TOOLS)):
                     return
             if event.get_extra("_nai_silent"):
                 message.chain = [part for part in message.chain if not isinstance(part, Plain)]
@@ -252,6 +256,8 @@ class NaiSeriesPlugin(Star):
         event.set_extra("_nai_preamble", [])
         if tool.name in NAI_TOOLS:
             event.set_extra("_nai_silent", True)
+        elif tool.name in NAI_LIBRARY_TOOLS:
+            return
         elif pending:
             await event.get_extra("_nai_original_send")(MessageChain(chain=pending))
 
@@ -330,20 +336,21 @@ class NaiSeriesPlugin(Star):
             raise ValueError("聊天生图模型必须选择 nai4 或 nai5")
         return family
 
-    def _llm_preset(self, family):
-        name = str(self.config.get(f"llm_preset_{family}", "")).strip()
+    def _llm_preset(self, family, explicit=None):
+        if explicit is not None and not isinstance(explicit, str):
+            raise ValueError("预设请填写名称、ID 或 none")
+        name = (explicit or "").strip()
         if not name:
-            name = str(self.config.get(f"default_preset_{family}", "")).strip()
+            name = str(self.config.get(f"llm_preset_{family}", "")).strip()
+            if not name:
+                name = str(self.config.get(f"default_preset_{family}", "")).strip()
         if name in ("", "none", "无"):
             return "none"
         presets = self._load_presets()
         preset = find_preset(presets, name, family)
         if preset is None:
             available = ", ".join(p.name for p in presets if p.family == family)[:200] or "无"
-            raise ValueError(
-                f"{family} 聊天生图预设 {name[:80]} 不存在. 请在插件配置中重新选择. "
-                f"可用预设: {available}"
-            )
+            raise ValueError(f"{family} 聊天生图预设 {name[:80]} 不存在. 可用预设: {available}")
         return preset.id
 
     def _check_image_route(self, site_id: str, *, start_route: str = "", precise: bool = False):
@@ -495,7 +502,7 @@ class NaiSeriesPlugin(Star):
         selections = {}
         if visual:
             index = result.pop("参考")
-            if not re.fullmatch(r"[1-9][0-9]{0,2}", index):
+            if index is not None and not re.fullmatch(r"[1-9][0-9]{0,2}", index):
                 raise ValueError("普通参考图片序号必须是从 1 开始的整数（最多三位）")
             selections["参考"] = index
         if precise:
@@ -1684,24 +1691,7 @@ class NaiSeriesPlugin(Star):
             if family in ("nai4", "nai5") and model_family(model) != family:
                 raise ValueError(f"请使用 /{model_family(model)} 调用另一模型族")
             if "角色" in flags:
-                role_id = flags.pop("角色").strip()
-                roles = [
-                    role
-                    for role in (self.config.get("character_references") or [])
-                    if isinstance(role, dict)
-                    and str(role.get("id") or "").strip().casefold() == role_id.casefold()
-                ]
-                if not role_id or not roles:
-                    raise ValueError(
-                        f"角色文本参考库中没有此 ID：{role_id or '未填写'}。"
-                        "图片精准参考请用 --ref 角色 [序号]"
-                    )
-                if len(roles) != 1:
-                    raise ValueError(f"角色文本参考库中有重复的 ID：{role_id}")
-                description = roles[0].get("prompt")
-                if not isinstance(description, str) or not 1 <= len(description.strip()) <= 2000:
-                    raise ValueError(f"角色 {role_id} 的描述应为 1–2000 字符")
-                flags["character_prompts"] = (description.strip(),)
+                flags["character_prompts"] = (character_prompt(self, event, flags.pop("角色")),)
             flags = await self._reference_flags(event, model, prompt, flags, describe_reply=True)
             if not any(
                 flags.get(key)
@@ -2141,6 +2131,105 @@ class NaiSeriesPlugin(Star):
             "Nai系列生图\n/nai4 描述 或 /nai5 描述\n批量: /3nai4 描述 或 /3nai5 描述\n选项放描述后: --count 3 --preset 名称 --raw --size 832x1216 --steps 23 --scale 5 --model 完整模型名\n/预设 nai4|nai5 名称 (none 关闭预设)\n/nai预设 [nai4|nai5] [页码]: 查看图册, 不产生生图费用\n/nai预设展示 [nai4|nai5] 名称 + 附图/引用图: 设置展示图(管理员)\n/nai预设试画 [nai4|nai5] 名称: 生成并保存样图(付费, 管理员)\n/nai模型 完整名 + /nai生图 描述\n/nai状态 /nai重绘 /nai任务\n/nai取消 [任务编号]: 取消自己当前会话的任务\n/nai取图 任务编号: 重新发送已保存图片, 不重新生图\n设置按当前用户和会话分别保存, 两模型预设互不影响."
         )
 
+    async def library_as_tool(self, event, action, kwargs):
+        """Return catalog or save results to the LLM so it can continue the turn.
+
+        Args:
+            event: The conversation event and the identity of the requesting user.
+            action: Catalog lookup or character creation.
+            kwargs: Arguments supplied by the registered tool.
+
+        Returns:
+            A tool result that the model can use before generating an image.
+        """
+        if event.get_extra("_nai_completion", False) or not self.config.get("enable_llm_tool"):
+            return "聊天生图工具未启用或本轮已结束。"
+        try:
+            self._check_access(event)
+            if action == "list":
+                return list_options(
+                    self, event, self._llm_family(), kwargs.get("query", ""), kwargs.get("page", 1)
+                )
+            if action == "save":
+                return save_character(
+                    self,
+                    event,
+                    kwargs.get("character_id"),
+                    kwargs.get("description"),
+                    scope=kwargs.get("scope", "personal"),
+                )
+            raise ValueError("未知的角色库操作")
+        except ValueError as exc:
+            return f"未完成：{exc}"
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("[NaiSeries] library access failed: %s", type(exc).__name__)
+            return "角色库暂时不可用，请稍后重试。"
+
+    def _tool_generation_flags(self, event, family, args):
+        """Map LLM tool arguments to the flags used by the generation pipeline.
+
+        Args:
+            event: Event supplying the user identity and image attachments.
+            family: Configured model family.
+            args: Structured generation or edit tool arguments.
+
+        Returns:
+            Validated options for a single generation request.
+
+        Raises:
+            ValueError: An option is invalid or incompatible with the reference mode.
+        """
+        flags = {"preset": self._llm_preset(family, args.get("preset"))}
+        if "size" in args:
+            if not isinstance(args["size"], str):
+                raise ValueError("尺寸请填写尺寸名称或 宽x高")
+            width, height = resolve_size(args["size"].strip())
+            flags["size"] = f"{width}x{height}"
+        for key in ("steps", "scale", "strength", "noise", "reference_strength"):
+            if key not in args:
+                continue
+            value = args[key]
+            if type(value) not in (int, float) or (key == "steps" and type(value) is not int):
+                raise ValueError(f"{key} 的数值格式无效")
+            flags["ref-strength" if key == "reference_strength" else key] = value
+        if "character_id" in args:
+            flags["character_prompts"] = (character_prompt(self, event, args["character_id"]),)
+
+        mode = args.get("reference_mode", "precise" if "reference_type" in args else "auto")
+        if mode not in ("auto", "img2img", "describe", "precise"):
+            raise ValueError("reference_mode 应为 auto、img2img、describe 或 precise")
+        if args.get("_img2img"):
+            if mode not in ("auto", "img2img"):
+                raise ValueError("编辑工具只支持图生图，普通或精准参考请使用生图工具")
+            mode = "img2img"
+        for key in ("image_index", "reference_index"):
+            if key in args and (type(args[key]) is not int or not 1 <= args[key] <= 16):
+                raise ValueError(f"{key} 应为 1–16 的图片序号")
+        image = str(args["image_index"]) if "image_index" in args else None
+        if mode == "precise":
+            if (
+                not isinstance(args.get("reference_type"), str)
+                or not args["reference_type"].strip()
+            ):
+                raise ValueError("精准参考需要指定 reference_type")
+            flags["ref"] = args["reference_type"].strip()
+            if "reference_index" in args:
+                flags["ref_index"] = str(args["reference_index"])
+                if image is not None:
+                    flags["参考"] = image
+            elif image is not None:
+                flags["ref_index"] = image
+        else:
+            if any(k in args for k in ("reference_type", "reference_index", "reference_strength")):
+                raise ValueError("精准参考参数需要使用 precise 模式")
+            if mode == "describe":
+                flags["参考"] = image
+            elif image is not None:
+                flags["image"] = image
+            if mode == "img2img":
+                flags["img2img"] = True
+        return flags
+
     async def generate_as_tool(self, event, family, kwargs):
         if event.get_extra("_nai_completion", False):
             return None
@@ -2150,23 +2239,23 @@ class NaiSeriesPlugin(Star):
             return None
         claim = None
         try:
+            self._check_access(event)
             family = self._llm_family()
-            count = self._count(kwargs.get("count", 1))
-            prompt = str(kwargs.get("prompt", ""))
-            preset = self._llm_preset(family)
-            editing = kwargs.get("_img2img", False)
+            requested_count = kwargs.get("count", 1)
+            if type(requested_count) is not int and not (
+                isinstance(requested_count, str) and requested_count.strip().isdigit()
+            ):
+                raise ValueError("生图数量必须是整数")
+            count = self._count(requested_count)
+            prompt = kwargs.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000:
+                raise ValueError("请提供 1-12000 字符的画面描述")
+            flags = self._tool_generation_flags(event, family, kwargs)
+            # The auto and edit tools can select the same attachment in one turn.
+            options = {"strength": 0.6, "noise": 0.1, **flags}
+            options.pop("img2img", None)
             signature = hashlib.sha256(
-                repr(
-                    (
-                        family,
-                        prompt,
-                        count,
-                        preset,
-                        kwargs.get("strength", 0.6),
-                        kwargs.get("noise", 0.1),
-                        kwargs.get("image_index"),
-                    )
-                ).encode()
+                json.dumps([family, prompt, count, options], sort_keys=True).encode()
             ).hexdigest()
             submitted = event.get_extra("_nai_submitted", {})
             if signature in submitted:
@@ -2175,16 +2264,6 @@ class NaiSeriesPlugin(Star):
             submitted[signature] = "preparing"
             event.set_extra("_nai_submitted", submitted)
             claim = (submitted, signature)
-            flags = {"preset": preset}
-            if editing:
-                flags.update(img2img=True)
-            for source, target in (
-                ("strength", "strength"),
-                ("noise", "noise"),
-                ("image_index", "image"),
-            ):
-                if source in kwargs:
-                    flags[target] = kwargs[source]
             flags = await self._reference_flags(event, self._model(family), prompt, flags)
             task_id = self._submit(
                 event,

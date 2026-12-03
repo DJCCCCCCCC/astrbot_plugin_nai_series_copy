@@ -63,7 +63,7 @@
   "character_references": {
     "description": "角色文本参考库",
     "type": "template_list",
-    "hint": "用 --角色 ID 调用。角色描述会作为独立的角色提示词发送。",
+    "hint": "这里管理共享角色。指令和聊天生图均可按 ID 使用角色。管理员也可通过聊天将新角色存入共享库。",
     "templates": {
       "character": {
         "name": "角色文本参考",
@@ -159,10 +159,10 @@
   "translation_as_image": {"description": "长翻译使用图片发送", "type": "bool", "default": true},
   "metadata_as_image": {"description": "反推结果使用图片发送", "type": "bool", "default": true, "hint": "关闭后以文字发送提示词和生成参数。"},
   "translation_image_threshold": {"description": "翻译转图片的字符阈值", "type": "int", "default": 300, "hint": "翻译超过此字符数时转为图片；需要开启翻译展示及长翻译图片开关。"},
-  "enable_llm_tool": {"description": "允许聊天调用生图", "type": "bool", "default": false},
+  "enable_llm_tool": {"description": "允许聊天调用生图", "type": "bool", "default": false, "hint": "启用后聊天模型可查询预设、选择尺寸与参考图、创建角色并生图。保存配置并重载插件后生效。"},
   "llm_model": {"description": "聊天生图模型", "type": "string", "options": ["nai4", "nai5"], "hint": "nai4 为 NAI 4.5, nai5 为 NAI 5. 仅影响聊天调用.", "default": "nai5"},
-  "llm_preset_nai4": {"description": "NAI 4.5 聊天生图预设", "type": "string", "hint": "填写预设名称或 ID. 留空使用 NAI 4.5 默认预设, none 不使用预设.", "default": ""},
-  "llm_preset_nai5": {"description": "NAI 5 聊天生图预设", "type": "string", "hint": "填写预设名称或 ID. 留空使用 NAI 5 默认预设, none 不使用预设.", "default": ""},
+  "llm_preset_nai4": {"description": "NAI 4.5 聊天生图预设", "type": "string", "hint": "本次聊天未选预设时使用此名称或 ID。留空沿用 NAI 4.5 默认预设，none 关闭默认预设。", "default": ""},
+  "llm_preset_nai5": {"description": "NAI 5 聊天生图预设", "type": "string", "hint": "本次聊天未选预设时使用此名称或 ID。留空沿用 NAI 5 默认预设，none 关闭默认预设。", "default": ""},
   "cfg_rescale_nai4": {"description": "NAI 4.5 CFG 重缩放", "type": "float", "default": 0},
   "cfg_rescale_nai5": {"description": "NAI 5 CFG 重缩放", "type": "float", "default": 0}
 }

@@ -2,6 +2,18 @@
 
 import re
 
+SIZE_PRESETS = {
+    "竖图": (832, 1216),
+    "横图": (1216, 832),
+    "方图": (1024, 1024),
+    "小方图": (640, 640),
+    "小竖图": (512, 768),
+    "长竖图": (768, 1280),
+    "长横图": (1280, 768),
+    "大竖图": (1024, 1536),
+    "大横图": (1536, 1024),
+}
+
 
 def generation_args(text):
     flags = {}
@@ -50,19 +62,8 @@ def generation_args(text):
 
 
 def resolve_size(value):
-    sizes = {
-        "竖图": (832, 1216),
-        "横图": (1216, 832),
-        "方图": (1024, 1024),
-        "小方图": (640, 640),
-        "小竖图": (512, 768),
-        "长竖图": (768, 1280),
-        "长横图": (1280, 768),
-        "大竖图": (1024, 1536),
-        "大横图": (1536, 1024),
-    }
-    if value in sizes:
-        return sizes[value]
+    if value in SIZE_PRESETS:
+        return SIZE_PRESETS[value]
     match = re.fullmatch(r"(\d+)[xX×](\d+)", value.strip())
     if not match:
         raise ValueError("尺寸请用 竖图/横图/方图 或 832x1216")
