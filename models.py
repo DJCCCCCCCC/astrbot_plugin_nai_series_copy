@@ -8,6 +8,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+GENERATION_SIZE_STEP = 64
+GENERATION_MAX_SIDE = 2048
+GENERATION_MAX_PIXELS = 2097152
+
 MODEL_ALIASES = {
     "nai4": "nai-diffusion-4-5-full",
     "nai45": "nai-diffusion-4-5-full",
@@ -129,9 +133,12 @@ class GenerationRequest:
             raise ValueError("模型名格式无效")
         if not self.prompt.strip() or len(self.prompt) > 16000:
             raise ValueError("提示词应为 1-16000 字符")
-        if any(v < 64 or v > 2048 or v % 64 for v in (self.width, self.height)):
+        if any(
+            v < GENERATION_SIZE_STEP or v > GENERATION_MAX_SIDE or v % GENERATION_SIZE_STEP
+            for v in (self.width, self.height)
+        ):
             raise ValueError("宽高必须是 64-2048 范围内的 64 倍数")
-        if self.width * self.height > 2097152:
+        if self.width * self.height > GENERATION_MAX_PIXELS:
             raise ValueError("图片面积不得超过 2097152 像素")
         if type(self.steps) is not int or not 1 <= self.steps <= 28:
             raise ValueError("步数必须是 1-28 的整数")

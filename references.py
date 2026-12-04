@@ -14,7 +14,7 @@ from astrbot.core.utils.media_utils import file_uri_to_path
 from PIL import Image as PILImage
 from PIL import ImageOps
 
-from .models import model_family
+from .models import GENERATION_MAX_PIXELS, GENERATION_MAX_SIDE, GENERATION_SIZE_STEP, model_family
 from .providers import GenerationError, _validate_image, download_image
 
 LIMIT = 24 * 1024 * 1024
@@ -511,6 +511,40 @@ def vision_reference_size(data: bytes) -> str:
     return "方图"
 
 
+def nearest_img2img_size(data: bytes, *, xiaoan_compatible: bool = False) -> tuple[int, int]:
+    """Find the closest legal generation size for the oriented base image.
+
+    Args:
+        data: Normalized image bytes with orientation applied.
+        xiaoan_compatible: Honor the relay's stricter bounds for custom canvases.
+
+    Returns:
+        Target width and height in pixels.
+    """
+    with PILImage.open(io.BytesIO(data)) as image:
+        width, height = image.size
+    max_pixels = 1024 * 1024 if xiaoan_compatible else GENERATION_MAX_PIXELS
+    scale = min(
+        1,
+        GENERATION_MAX_SIDE / max(width, height),
+        math.sqrt(max_pixels / (width * height)),
+    )
+    target_width, target_height = width * scale, height * scale
+    custom_max_side = 1024 if xiaoan_compatible else GENERATION_MAX_SIDE
+    sides = range(GENERATION_SIZE_STEP, custom_max_side + 1, GENERATION_SIZE_STEP)
+    candidates = [(w, h) for w in sides for h in sides if w * h <= max_pixels]
+    if xiaoan_compatible:
+        # The relay's normal portrait preset is accepted outside its custom canvas bounds.
+        candidates.extend(((832, 1216), (1216, 832)))
+    return min(
+        candidates,
+        key=lambda size: (
+            (size[0] - target_width) ** 2 + (size[1] - target_height) ** 2,
+            size[0] * size[1],
+        ),
+    )
+
+
 def normalize_image(data, size=None, *, precise=False, reference_model="nai5", max_side=None):
     _validate_image(data)
     with PILImage.open(io.BytesIO(data)) as source:
@@ -545,7 +579,7 @@ def normalize_image(data, size=None, *, precise=False, reference_model="nai5", m
         if max_side:
             image.thumbnail((max_side, max_side), PILImage.Resampling.LANCZOS)
         if not precise and size and image.size != size:
-            image = image.resize(size, PILImage.Resampling.LANCZOS)
+            image = ImageOps.fit(image, size, PILImage.Resampling.LANCZOS)
         output = io.BytesIO()
         image.save(output, format="PNG")
         value = output.getvalue()

@@ -10,6 +10,7 @@ import test_behavior as behavior
 from astrbot_plugin_nai_series.models import GenerationRequest
 from astrbot_plugin_nai_series.providers import (
     GeneratedImage,
+    GenerationError,
     OfficialNovelAIProvider,
     OpenAIImagesProvider,
     ProviderRouter,
@@ -344,6 +345,128 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.strength, 0.45)
             self.assertTrue(request.image)
 
+    async def test_img2img_commands_fit_source_to_legal_generation_dimensions(self):
+        from PIL import Image
+
+        self.plugin.config.update(size_nai4="大横图", size_nai5="方图")
+        for handler, dimensions, rotate, expected in (
+            (self.plugin.cmd_nai4, (1090, 700), True, (704, 1088)),
+            (self.plugin.cmd_nai5, (700, 1090), False, (704, 1088)),
+            (self.plugin.cmd_nai4, (3000, 750), False, (2048, 512)),
+            (self.plugin.cmd_nai5, (2000, 2000), False, (1408, 1472)),
+        ):
+            with self.subTest(dimensions=dimensions, rotate=rotate):
+                data = io.BytesIO()
+                with Image.new("RGB", dimensions, "blue") as source:
+                    if rotate:
+                        exif = source.getexif()
+                        exif[274] = 6
+                        source.save(data, format="JPEG", exif=exif)
+                    else:
+                        source.save(data, format="PNG")
+                event = message_event([image_segment(data.getvalue())])
+                result = [item async for item in handler(event, "cat --img2img")]
+                self.assertIn("已提交", str(result))
+                await self.finish()
+                request = self.plugin.router.generate.await_args.args[0]
+                self.assertEqual((request.width, request.height), expected)
+                with Image.open(io.BytesIO(base64.b64decode(request.image))) as image:
+                    self.assertEqual(image.size, expected)
+
+    async def test_img2img_autosize_applies_xiaoan_native_limits_on_eligible_routes(self):
+        from PIL import Image
+
+        router = ProviderRouter(
+            {
+                "image_endpoints": [
+                    {
+                        "id": name,
+                        "base_url": f"https://{host}/ai/generate-image",
+                        "api_key": "test",
+                        "request_mode": "native",
+                    }
+                    for name, host in (("other", "other.example"), ("relay", "api.xiaoan.site"))
+                ]
+            }
+        )
+        self.plugin.router = router
+        primary, xiaoan = router.providers
+        primary.generate = AsyncMock(side_effect=GenerationError("Rejected", 403))
+        xiaoan.generate = AsyncMock(return_value=[GeneratedImage(png())])
+        data = io.BytesIO()
+        with Image.new("RGB", (700, 1090), "orange") as source:
+            source.save(data, format="PNG")
+
+        for suffix, expected in (("", (704, 1024)), (" --生站 relay", (704, 1024))):
+            event = message_event([image_segment(data.getvalue())])
+            replies = [item async for item in self.plugin.cmd_nai5(event, "cat" + suffix)]
+            self.assertIn("已提交", str(replies))
+            await self.finish()
+            outgoing = xiaoan.generate.await_args.args[0]
+            self.assertEqual((outgoing.width, outgoing.height), expected)
+            with Image.open(io.BytesIO(base64.b64decode(outgoing.image))) as source:
+                self.assertEqual(source.size, expected)
+        primary.generate.assert_awaited_once()
+        self.assertEqual(xiaoan.generate.await_count, 2)
+
+        primary.generate.side_effect = None
+        primary.generate.return_value = [GeneratedImage(png())]
+        event = message_event([image_segment(data.getvalue())])
+        [item async for item in self.plugin.cmd_nai5(event, "cat --生站 other")]
+        await self.finish()
+        outgoing = primary.generate.await_args.args[0]
+        self.assertEqual((outgoing.width, outgoing.height), (704, 1088))
+        self.assertEqual(xiaoan.generate.await_count, 2)
+
+    async def test_explicit_img2img_size_center_crops_source(self):
+        from PIL import Image
+
+        data = io.BytesIO()
+        with Image.new("RGB", (192, 64), "red") as source:
+            source.paste("green", (56, 0, 136, 64))
+            source.save(data, format="PNG")
+        event = message_event([image_segment(data.getvalue())])
+        result = [v async for v in self.plugin.cmd_nai5(event, "cat --img2img --size 128x128")]
+        self.assertIn("已提交", str(result))
+        await self.finish()
+        request = self.plugin.router.generate.await_args.args[0]
+        self.assertEqual((request.width, request.height), (128, 128))
+        with Image.open(io.BytesIO(base64.b64decode(request.image))) as image:
+            self.assertEqual(image.size, (128, 128))
+            for x in (0, 64, 127):
+                self.assertEqual(image.convert("RGB").getpixel((x, 64)), (0, 128, 0))
+
+    async def test_legacy_img2img_reroll_uses_stored_size_and_normalized_pixels(self):
+        from PIL import Image
+
+        event = message_event([image_segment()])
+        owner = self.plugin._key(event)
+        data = io.BytesIO()
+        with Image.new("RGB", (832, 1216), "orange") as legacy:
+            legacy.save(data, format="PNG")
+        self.plugin.store.put(
+            owner,
+            {
+                "last_request": {
+                    "model": "nai-diffusion-5-full",
+                    "action": "img2img",
+                    "prompt": "stored cat",
+                    "negative_prompt": "",
+                    "width": 832,
+                    "height": 1216,
+                    "reference_id": self.plugin.store.save_reference(owner, data.getvalue()),
+                }
+            },
+        )
+        self.plugin.config["size_nai5"] = "小方图"
+        result = [item async for item in self.plugin.cmd_reroll(event)]
+        self.assertIn("已提交", str(result))
+        await self.finish()
+        self.plugin.router.generate.assert_awaited_once()
+        request = self.plugin.router.generate.await_args.args[0]
+        self.assertEqual((request.width, request.height), (832, 1216))
+        self.assertEqual(base64.b64decode(request.image), data.getvalue())
+
     async def test_quoted_image_is_translated_with_user_instruction(self):
         event = message_event([{"type": "reply", "data": {"id": 123}}])
         event.bot.call_action.return_value = {"message": [image_segment()]}
@@ -416,7 +539,7 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         await self.finish()
         request = self.plugin.router.generate.await_args.args[0]
         self.assertEqual(request.action, "img2img")
-        self.assertEqual((request.width, request.height), (1024, 1536))
+        self.assertEqual((request.width, request.height), (64, 64))
 
     async def test_precise_reference_command_and_reroll(self):
         event = message_event([{"type": "reply", "data": {"id": 123}}])
@@ -961,19 +1084,26 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_edit_tool_preserves_preset_and_deduplicates(self):
         from astrbot_plugin_nai_series.tools import make_tools
+        from PIL import Image
 
         self.plugin.config["enable_llm_tool"] = True
-        event = message_event([image_segment()])
+        selected = io.BytesIO()
+        with Image.new("RGB", (447, 639), "green") as source:
+            source.save(selected, format="PNG")
+        event = message_event([image_segment(), image_segment(selected.getvalue())])
         tool = make_tools(self.plugin)[1]
         self.assertNotIn("url", tool.parameters["properties"])
         context = SimpleNamespace(context=SimpleNamespace(event=event))
         for _ in range(2):
-            await tool.call(context, prompt="cat", strength=0.5)
+            await tool.call(context, prompt="cat", strength=0.5, image_index=2)
         await self.finish()
         request = self.plugin.router.generate.call_args.args[0]
         self.assertEqual(request.action, "img2img")
         self.assertEqual(request.prompt, "style5, cat")
         self.assertEqual(request.negative_prompt, "bad5")
+        self.assertEqual((request.width, request.height), (448, 640))
+        with Image.open(io.BytesIO(base64.b64decode(request.image))) as image:
+            self.assertEqual(image.size, (448, 640))
         self.plugin.router.generate.assert_awaited_once()
 
     async def test_stale_reference_fails_before_provider(self):

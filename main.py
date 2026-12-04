@@ -46,6 +46,7 @@ from .providers import GenerationError, ProviderRouter
 from .references import (
     collect_images,
     inspect_precise_reference,
+    nearest_img2img_size,
     normalize_image,
     qq_avatar_prompt,
     resolve_apng_attachment,
@@ -462,13 +463,23 @@ class NaiSeriesPlugin(Star):
                 raise ValueError("图生图参数需要参考图, 请附图或引用图片消息")
             return flags
         # Validate generation settings before downloading any reference.
-        draft_flags = {**flags, "reference_id": "0" * 64}
+        draft_flags = {"size": "方图", **flags, "reference_id": "0" * 64}
         draft = self._request(
             model, prompt, self._preset(event, model, flags.get("preset")), draft_flags
         )
         try:
             data = await resolve_image(event, flags.get("image"), candidates=candidates)
-            data = await asyncio.to_thread(normalize_image, data, (draft.width, draft.height))
+            if "size" in flags:
+                size = (draft.width, draft.height)
+            else:
+                site_id = str(flags.get("生站", "")).strip().lower()
+                xiaoan_sites = self.router.xiaoan_native_sites
+                size = nearest_img2img_size(
+                    data,
+                    xiaoan_compatible=site_id in xiaoan_sites if site_id else bool(xiaoan_sites),
+                )
+                flags = {**flags, "size": f"{size[0]}x{size[1]}"}
+            data = await asyncio.to_thread(normalize_image, data, size)
         except TimeoutError:
             raise ValueError("参考图读取超时, 请重新发图") from None
         return {**flags, "reference_id": self.store.save_reference(self._key(event), data)}
@@ -2121,6 +2132,7 @@ class NaiSeriesPlugin(Star):
             "QQ 可在描述里 @ 用户，把头像分别用作角色外观参考。需要支持图片的翻译模型。\n"
             "/nai4、/nai5、/nai生图: 附图自动图生图; 引用图片先生成提示词再文生图\n"
             "--strength 0.6 --noise 0.1; 多图用 --image 1 选择; --img2img 可强制要求参考图\n"
+            "图生图默认按底图匹配最近的合法尺寸，可用 --size 指定，底图按比例居中裁剪。\n"
             "步数支持 1-28; /nai重绘 沿用上次参考图重新生成\n"
             "工作区的「APNG 伪装」可设置封面。工作区和插件配置均可开启默认伪装，也可用 --伪装 单次启用。\n"
             "附上或引用已有图片后，发送 /nai5 --伪装 直接封装成 APNG。\n"

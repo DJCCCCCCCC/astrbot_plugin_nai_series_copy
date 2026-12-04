@@ -225,6 +225,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.context = SimpleNamespace(send_message=AsyncMock(return_value=True))
         self.plugin.translator = PromptTranslator(self.plugin.config)
         self.plugin.router = AsyncMock()
+        self.plugin.router.xiaoan_native_sites = set()
         self.plugin.router.generate.return_value = ([GeneratedImage(png())], "test")
 
     async def asyncTearDown(self):

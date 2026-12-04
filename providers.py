@@ -587,6 +587,7 @@ class ProviderRouter:
         self.providers: list[OpenAIImagesProvider | OfficialNovelAIProvider] = []
         self.model_overrides: dict[str, str] = {}
         self.precise_reference_models: dict[str, str] = {}
+        self.xiaoan_native_sites: set[str] = set()
         self.next_index = 0
         entries = config.get("image_endpoints", [])
         self.migrated_endpoints: list[dict[str, Any]] = []
@@ -637,6 +638,8 @@ class ProviderRouter:
                 # Legacy official routes had precise reference enabled automatically.
                 entry["supports_precise_reference"] = True
             if mode == "native":
+                if parsed.hostname == "api.xiaoan.site":
+                    self.xiaoan_native_sites.add(name)
                 base = url.rstrip("/")
                 if official:
                     base = f"{parsed.scheme}://{parsed.netloc}"
