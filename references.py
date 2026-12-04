@@ -546,8 +546,10 @@ def nearest_img2img_size(data: bytes, *, xiaoan_compatible: bool = False) -> tup
 
 
 def normalize_image(data, size=None, *, precise=False, reference_model="nai5", max_side=None):
-    _validate_image(data)
-    with PILImage.open(io.BytesIO(data)) as source:
+    formats = ("PNG", "JPEG", "WEBP", "GIF")
+    _validate_image(data, formats=formats)
+    with PILImage.open(io.BytesIO(data), formats=formats) as source:
+        # Inputs such as QQ stickers may be GIFs despite their filename.
         image = ImageOps.exif_transpose(source)
         if precise and model_family(reference_model) == "nai4":
             canvases = ((1024, 1536), (1472, 1472), (1536, 1024))

@@ -86,6 +86,15 @@ class DomainTests(unittest.TestCase):
     def test_batch_count_flag(self):
         self.assertEqual(generation_args("猫 --count 3"), ("猫", {"count": "3"}))
 
+    def test_img2img_switch_alias(self):
+        for name in ("图改", "img2img"):
+            with self.subTest(name=name):
+                self.assertEqual(generation_args(f"猫 --{name}"), ("猫", {"img2img": True}))
+        with self.assertRaisesRegex(ValueError, "重复参数"):
+            generation_args("猫 --img2img --图改")
+        with self.assertRaisesRegex(ValueError, "--图改 不接受参数"):
+            generation_args("猫 --图改 1")
+
     def test_invalid_generation_rejected(self):
         for kwargs in [{"steps": 0}, {"width": 833}, {"scale": 40}]:
             with self.assertRaises(ValueError):

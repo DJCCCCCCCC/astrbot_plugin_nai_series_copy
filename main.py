@@ -395,9 +395,13 @@ class NaiSeriesPlugin(Star):
             raise ValueError("步数必须是 1-28 的整数")
         if any(isinstance(flags.get(key), bool) for key in ("strength", "noise")):
             raise ValueError("strength/noise 必须在 0-1 之间")
+        positive = ", ".join(p for p in (artist.strip(), translated.strip()) if p)
+        if flags.get("img2img") and not positive:
+            # Compatible image endpoints may require a nonempty prompt.
+            positive = "image"
         return GenerationRequest(
             model=model,
-            prompt=", ".join(p for p in (artist.strip(), translated.strip()) if p),
+            prompt=positive,
             negative_prompt=negative,
             width=width,
             height=height,
@@ -500,7 +504,7 @@ class NaiSeriesPlugin(Star):
             ValueError: The requested combination or image selection is invalid.
         """
         if any(key in flags for key in ("img2img", "strength", "noise")):
-            raise ValueError("普通参考和精准参考不能与 --img2img、--strength 或 --noise 同时使用")
+            raise ValueError("普通参考和精准参考不能与 --图改、--strength 或 --noise 同时使用")
         precise = "ref" in flags
         visual = "参考" in flags
         if visual and "image" in flags:
@@ -585,14 +589,20 @@ class NaiSeriesPlugin(Star):
         self._check_access(event)
         flags = flags or {}
         if not snapshot and (
-            (not prompt.strip() and not flags.get("vision_reference_id")) or len(prompt) > 12000
+            (not prompt.strip() and not (flags.get("img2img") or flags.get("vision_reference_id")))
+            or len(prompt) > 12000
         ):
             raise ValueError("请提供 1-12000 字符的画面描述")
         preset = None if snapshot else self._preset(event, model, flags.get("preset"))
         draft = (
             GenerationRequest(**{**snapshot, "request_mode": ""})
             if snapshot
-            else self._request(model, prompt or "image", preset, flags)
+            else self._request(
+                model,
+                "image" if not prompt and flags.get("vision_reference_id") else prompt,
+                preset,
+                flags,
+            )
         )
         route = str(flags.get("route", "")).strip().lower()
         site_id = str(flags.get("生站", "")).strip().lower()
@@ -634,7 +644,11 @@ class NaiSeriesPlugin(Star):
                 "apng_cover_id": cover_id,
                 "onebot_self_id": onebot_self_id,
                 "artist": preset.artist_prompt if preset else "",
-                "raw": bool(snapshot or flags.get("raw")),
+                "raw": bool(
+                    snapshot
+                    or flags.get("raw")
+                    or (draft.action == "img2img" and not prompt.strip())
+                ),
                 "silent": silent,
                 "preview": asdict(save_as) if save_as else None,
                 "batch_id": batch_id,
@@ -2131,7 +2145,8 @@ class NaiSeriesPlugin(Star):
             "参考类型有角色、风格、角色＋风格。NAI 5 还支持服装。\n"
             "QQ 可在描述里 @ 用户，把头像分别用作角色外观参考。需要支持图片的翻译模型。\n"
             "/nai4、/nai5、/nai生图: 附图自动图生图; 引用图片先生成提示词再文生图\n"
-            "--strength 0.6 --noise 0.1; 多图用 --image 1 选择; --img2img 可强制要求参考图\n"
+            "--strength 0.6 --noise 0.1; 多图用 --image 1 选择; --图改 强制走图生图\n"
+            "附图或引用图片后，可以只发 /nai5 --图改，省略画面描述。\n"
             "图生图默认按底图匹配最近的合法尺寸，可用 --size 指定，底图按比例居中裁剪。\n"
             "步数支持 1-28; /nai重绘 沿用上次参考图重新生成\n"
             "工作区的「APNG 伪装」可设置封面。工作区和插件配置均可开启默认伪装，也可用 --伪装 单次启用。\n"

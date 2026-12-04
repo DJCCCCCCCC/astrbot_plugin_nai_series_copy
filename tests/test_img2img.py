@@ -83,6 +83,36 @@ class ReferenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await resolve_image(event))
         event.bot.call_action.assert_awaited_with("get_msg", message_id=123)
 
+    async def test_qq_gif_named_png_uses_first_frame_as_static_reference(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from PIL import Image
+
+        with (
+            TemporaryDirectory() as directory,
+            Image.new("RGB", (356, 427), "red") as first,
+            Image.new("RGB", first.size, "blue") as second,
+        ):
+            path = Path(directory) / "emoji.png"
+            for extra_frames in ([], [second]):
+                with self.subTest(frames=1 + len(extra_frames)):
+                    first.save(
+                        path, format="GIF", save_all=True, append_images=extra_frames, duration=100
+                    )
+                    with Image.open(path) as gif:
+                        self.assertEqual((gif.format, gif.n_frames), ("GIF", 1 + len(extra_frames)))
+                    event = message_event([{"type": "image", "data": {"file": str(path)}}])
+                    normalized = await resolve_image(event)
+                    with Image.open(io.BytesIO(normalized)) as result:
+                        self.assertEqual(
+                            (result.format, result.n_frames, result.mode), ("PNG", 1, "RGB")
+                        )
+                        self.assertEqual(result.size, first.size)
+                        self.assertEqual(result.getpixel((178, 213)), (255, 0, 0))
+            with self.assertRaises(GenerationError):
+                OfficialNovelAIProvider._decode_image(base64.b64encode(path.read_bytes()).decode())
+
     async def test_raw_reply_keeps_embedded_component(self):
         event = message_event(
             [{"type": "reply", "id": "123", "chain": [image_segment()]}],
@@ -502,7 +532,7 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         await self.finish()
         self.assertEqual(self.plugin.translator.translate.await_args.args[0], "")
         self.assertEqual(self.plugin.router.generate.await_args.args[0].action, "generate")
-        result = [v async for v in self.plugin.cmd_nai5(event, "cat --img2img")]
+        result = [v async for v in self.plugin.cmd_nai5(event, "cat --图改")]
         self.assertIn("已提交", str(result))
         await self.finish()
         self.assertEqual(self.plugin.router.generate.await_args.args[0].action, "img2img")
@@ -540,6 +570,24 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         request = self.plugin.router.generate.await_args.args[0]
         self.assertEqual(request.action, "img2img")
         self.assertEqual((request.width, request.height), (64, 64))
+
+    async def test_img2img_can_omit_the_description(self):
+        self.plugin.translator.translate = AsyncMock()
+        event = message_event([{"type": "reply", "data": {"id": 123}}])
+        event.bot.call_action.return_value = {"message": [image_segment()]}
+        for command, expected_prompt in (("--图改", "style5"), ("--图改 --preset none", "image")):
+            with self.subTest(command=command):
+                replies = [item async for item in self.plugin.cmd_nai5(event, command)]
+                self.assertIn("已提交", str(replies))
+                await self.finish()
+                request = self.plugin.router.generate.await_args.args[0]
+                self.assertEqual(request.action, "img2img")
+                self.assertEqual(request.prompt, expected_prompt)
+                self.assertTrue(request.image)
+        missing_image = [item async for item in self.plugin.cmd_nai5(message_event([]), "--图改")]
+        self.assertIn("请在同一条消息附图", str(missing_image))
+        self.assertEqual(self.plugin.router.generate.await_count, 2)
+        self.plugin.translator.translate.assert_not_awaited()
 
     async def test_precise_reference_command_and_reroll(self):
         event = message_event([{"type": "reply", "data": {"id": 123}}])
@@ -822,7 +870,7 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
                 "精准参考类型有服装、角色、风格、角色＋风格",
             ),
             (self.plugin.cmd_nai5, "cat --ref-strength 2", "指定精准参考类型"),
-            (self.plugin.cmd_nai5, "cat --ref costume --img2img", "不能与 --img2img"),
+            (self.plugin.cmd_nai5, "cat --ref costume --图改", "不能与 --图改"),
             (self.plugin.cmd_nai5, "cat --ref costume --ref-strength 6", "0–5"),
             (self.plugin.cmd_nai5, "cat --ref style --生站 secondary", "精准参考"),
         ):

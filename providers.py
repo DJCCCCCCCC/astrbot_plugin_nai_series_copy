@@ -132,12 +132,12 @@ async def download_image(url, timeout):
         raise GenerationError("图片 URL 下载失败: 网络连接错误; 未重新生成") from exc
 
 
-def _validate_image(data: bytes) -> None:
+def _validate_image(data: bytes, *, formats: tuple[str, ...] = ("PNG", "JPEG", "WEBP")) -> None:
     if len(data) > 24 * 1024 * 1024:
         raise GenerationError("图片超出大小限制")
     try:
-        with PILImage.open(io.BytesIO(data)) as image:
-            if image.format not in ("PNG", "JPEG", "WEBP") or image.width * image.height > 24000000:
+        with PILImage.open(io.BytesIO(data), formats=formats) as image:
+            if image.width * image.height > 24000000:
                 raise ValueError("Invalid image dimensions or format")
             image.load()
     except (OSError, ValueError, PILImage.DecompressionBombError) as exc:
