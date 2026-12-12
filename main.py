@@ -42,6 +42,7 @@ from .models import (
     reference_types,
 )
 from .nai_metadata import read_nai_metadata
+from .presets import PRESET_HELP, manage_preset, save_preset
 from .providers import GenerationError, ProviderRouter
 from .references import (
     collect_images,
@@ -994,130 +995,7 @@ class NaiSeriesPlugin(Star):
         if not web_request.username:
             return error_response("请先登录 Dashboard", status_code=401)
         try:
-            data = await web_request.json()
-            if not isinstance(data, dict):
-                raise ValueError("请求内容必须是对象")
-            family = data.get("family")
-            if family not in ("nai4", "nai5"):
-                raise ValueError("请选择 NAI 4.5 或 NAI 5")
-            keys = (
-                "name",
-                "model",
-                "artist_prompt",
-                "description",
-                "preview_prompt",
-                "preview_size",
-            )
-            if any(not isinstance(data.get(key), str) for key in keys):
-                raise ValueError("预设字段格式无效")
-            if data.get("negative_prompt") is not None and not isinstance(
-                data["negative_prompt"], str
-            ):
-                raise ValueError("负面提示词格式无效")
-            name = data["name"].strip()
-            model = normalize_model(data["model"].strip())
-            if not name or len(data["name"]) > 100 or name.casefold() in ("none", "无"):
-                raise ValueError("预设名称不能为空、保留名称或超过 100 字符")
-            if not data["model"].strip() or model_family(model) != family:
-                raise ValueError("模型与预设模型族不匹配")
-            if (
-                any(len(data[key]) > 12000 for key in ("artist_prompt", "preview_prompt"))
-                or len(data.get("negative_prompt") or "") > 12000
-                or len(data["description"]) > 1000
-                or len(data["preview_size"]) > 32
-            ):
-                raise ValueError("预设文本过长")
-            width, height = resolve_size(data["preview_size"].strip())
-            GenerationRequest(model, "preview", "", width=width, height=height)
-            requested_id = data.get("id", "")
-            if not isinstance(requested_id, str):
-                raise ValueError("预设 ID 格式无效")
-            raw_presets = self.config.get("presets", [])
-            if not isinstance(raw_presets, list):
-                raise ValueError("当前预设配置不是列表，请先在插件设置中修复")
-            presets = self._load_presets()
-            existing = (
-                next((p for p in presets if p.id == requested_id and p.family == family), None)
-                if requested_id
-                else None
-            )
-            if requested_id and existing is None:
-                raise ValueError("预设不存在或所属模型族已改变")
-            preset_id = existing.id if existing else uuid.uuid4().hex
-            for item in presets:
-                if (
-                    item.family == family
-                    and item is not existing
-                    and (
-                        name.casefold() in (item.name.casefold(), item.id.casefold())
-                        or preset_id.casefold() in (item.name.casefold(), item.id.casefold())
-                    )
-                ):
-                    raise ValueError("预设名称或 ID 与现有预设冲突")
-            entry = {
-                "__template_key": family,
-                "id": preset_id,
-                "name": name,
-                "model": model,
-                "artist_prompt": data["artist_prompt"].strip(),
-                "negative_prompt": data.get("negative_prompt"),
-                "description": data["description"].strip(),
-                "preview_prompt": data["preview_prompt"].strip(),
-                "preview_size": data["preview_size"].strip(),
-            }
-            updated = list(raw_presets)
-            if existing:
-                index = next(
-                    index
-                    for (index, _), item in zip(
-                        ((i, raw) for i, raw in enumerate(raw_presets) if parse_presets([raw])),
-                        presets,
-                    )
-                    if item is existing
-                )
-                if isinstance(updated[index], dict):
-                    entry = {**updated[index], **entry}
-                updated[index] = entry
-            else:
-                updated.append(entry)
-            save = getattr(self.config, "save_config", None)
-            if not callable(save):
-                raise ValueError("当前配置不支持保存预设")
-            if existing and existing.name != name:
-                with self.store.connect() as db:
-                    for key, value in db.execute(
-                        "SELECT key, value FROM state WHERE key LIKE 'session:%'"
-                    ).fetchall():
-                        state = json.loads(value)
-                        selection = state.get("presets", {}) if isinstance(state, dict) else {}
-                        if (
-                            isinstance(selection, dict)
-                            and str(selection.get(family, "")).casefold()
-                            == existing.name.casefold()
-                        ):
-                            selection[family] = preset_id
-                            db.execute(
-                                "UPDATE state SET value=? WHERE key=?",
-                                (json.dumps(state, ensure_ascii=False), key),
-                            )
-            old_values = {
-                key: self.config.get(key)
-                for key in ("presets", f"default_preset_{family}", f"llm_preset_{family}")
-            }
-            self.config["presets"] = updated
-            if existing:
-                for key in (f"default_preset_{family}", f"llm_preset_{family}"):
-                    if str(self.config.get(key, "")).casefold() == existing.name.casefold():
-                        self.config[key] = preset_id
-            try:
-                save()
-            except Exception:
-                for key, value in old_values.items():
-                    if value is None:
-                        self.config.pop(key, None)
-                    else:
-                        self.config[key] = value
-                raise
+            preset_id = save_preset(self.config, self.store, await web_request.json())
             return json_response({"id": preset_id})
         except (ValueError, TypeError) as exc:
             return error_response(str(exc), status_code=400)
@@ -1825,18 +1703,48 @@ class NaiSeriesPlugin(Star):
 
     @filter.command("nai预设")
     async def cmd_gallery(self, event: AstrMessageEvent, query: GreedyStr = GreedyStr):
+        """Show the gallery or manage shared presets as an administrator.
+
+        Args:
+            event: Chat event providing the sender's permissions.
+            query: Optional family and page, or a preset management command.
+
+        Yields:
+            Gallery pages, usage guidance or the outcome of a preset change.
+        """
+        text = "" if query is GreedyStr else str(query or "").strip()
+        args = text.split()
+        if args and args[0] == "帮助":
+            yield event.plain_result(PRESET_HELP)
+            return
+        if args and args[0] in ("添加", "新增", "修改", "编辑", "删除"):
+            if not event.is_admin():
+                yield event.plain_result("仅 AstrBot 管理员可以添加、修改或删除共享预设。")
+                return
+            try:
+                result = manage_preset(self.config, self.store, text)
+            except ValueError as exc:
+                result = str(exc)
+            except Exception:
+                logger.exception("[NaiSeries] Failed to manage a chat preset")
+                result = "预设保存失败，请查看日志。"
+            yield event.plain_result(result)
+            return
         try:
-            args = str(query or "").split()
             presets = self._load_presets()
             if args and args[0] in ("nai4", "nai5"):
                 family = args.pop(0)
                 presets = [p for p in presets if p.family == family]
+            if len(args) > 1 or (args and not args[0].isdecimal()):
+                raise ValueError(
+                    "查看图册请用 /nai预设 [nai4|nai5] [页码]，管理用法见 /nai预设 帮助"
+                )
             pages = max(1, math.ceil(len(presets) / 6))
             page = int(args[0]) if args else 1
             if not 1 <= page <= pages:
                 raise ValueError(f"页码必须在 1-{pages}")
             if not presets:
-                yield event.plain_result("没有配置预设, 请在插件设置的预设列表添加")
+                yield event.plain_result("暂无预设。管理员可以在聊天中添加，详见 /nai预设 帮助。")
                 return
             selected = presets[(page - 1) * 6 : page * 6]
             data = await asyncio.to_thread(
@@ -2155,6 +2063,7 @@ class NaiSeriesPlugin(Star):
             "附上或引用 NovelAI 原 PNG 后，发送 /nai5 --反推 查看提示词和生成参数。\n"
             "/nai排行 日|周|总: 查看生图排行榜，默认总榜\n"
             "单次锁定生图站: /nai5 描述 --生站 站点ID。省略时每次从首选站开始，明确未受理才切换。\n"
+            "/nai预设 帮助 查看添加、修改、删除共享预设的用法（管理员）。\n"
             "Nai系列生图\n/nai4 描述 或 /nai5 描述\n批量: /3nai4 描述 或 /3nai5 描述\n选项放描述后: --count 3 --preset 名称 --raw --size 832x1216 --steps 23 --scale 5 --model 完整模型名\n/预设 nai4|nai5 名称 (none 关闭预设)\n/nai预设 [nai4|nai5] [页码]: 查看图册, 不产生生图费用\n/nai预设展示 [nai4|nai5] 名称 + 附图/引用图: 设置展示图(管理员)\n/nai预设试画 [nai4|nai5] 名称: 生成并保存样图(付费, 管理员)\n/nai模型 完整名 + /nai生图 描述\n/nai状态 /nai重绘 /nai任务\n/nai取消 [任务编号]: 取消自己当前会话的任务\n/nai取图 任务编号: 重新发送已保存图片, 不重新生图\n设置按当前用户和会话分别保存, 两模型预设互不影响."
         )
 
