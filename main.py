@@ -16,7 +16,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import At, File, Image, Plain, Reply
 from astrbot.api.star import Context, Star, StarTools
-from astrbot.api.web import error_response, json_response
+from astrbot.api.web import error_response, file_response, json_response
 from astrbot.api.web import request as web_request
 from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.core.platform.astrbot_message import MessageMember
@@ -24,11 +24,13 @@ from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+from PIL import Image as PILImage
+from starlette.responses import Response
 
 from .apng import APNG_COVER_LIMIT, encode_apng, normalize_apng_cover, restore_apng
 from .background import ACTIVE, LABELS, BackgroundQueue
 from .commands import generation_args, resolve_size
-from .gallery import render_gallery, save_preview
+from .gallery import library_page, render_gallery, save_preview, thumbnail
 from .llm_library import character_prompt, list_options, save_character
 from .models import (
     GenerationRequest,
@@ -56,7 +58,7 @@ from .references import (
     resolve_qq_avatars,
     vision_reference_size,
 )
-from .storage import APNG_COVER_KEY, Store
+from .storage import APNG_COVER_KEY, VISIBLE_JOBS, Store
 from .tools import make_tools
 from .translator import PromptTranslator, split_avatar_prompt, split_translated_prompt
 
@@ -109,6 +111,12 @@ class NaiSeriesPlugin(Star):
         )
         context.register_web_api(
             "/astrbot_plugin_nai_series/library", self.library, ["GET"], "Get library data"
+        )
+        context.register_web_api(
+            "/astrbot_plugin_nai_series/library/image",
+            self.library_image,
+            ["GET"],
+            "Get a library thumbnail, preview or original file",
         )
         context.register_web_api(
             "/astrbot_plugin_nai_series/library/presets/save",
@@ -913,81 +921,84 @@ class NaiSeriesPlugin(Star):
             page = max(0, int(query.get("page", 0)))
         except (TypeError, ValueError):
             return error_response("页码无效", status_code=400)
-        today = datetime.now().astimezone().date()
-        rankings = {}
-        with self.store.connect() as db:
-            for key, start in (
-                ("day", today.isoformat()),
-                ("week", (today - timedelta(days=today.weekday())).isoformat()),
-                ("total", "0000-01-01"),
-            ):
-                records = db.execute(
-                    "SELECT user_id, COUNT(*) FROM usage WHERE status='generated' AND day >= ? AND day <= ? GROUP BY user_id ORDER BY COUNT(*) DESC, user_id LIMIT 50",
-                    (start, today.isoformat()),
-                ).fetchall()
-                rankings[key] = [
-                    {
-                        "user": user,
-                        "nickname": self.store.get("user_name:" + user, ""),
-                        "count": count,
-                    }
-                    for user, count in records
-                ]
-        images = []
-        canvas_owner = "dashboard:" + hashlib.sha256(web_request.username.encode()).hexdigest()
-        visible_jobs = []
-        for job in self.store.jobs() if view in ("", "gallery") else []:
-            if job.get("origin") == "canvas" and job.get("owner") != canvas_owner:
-                continue
-            path = self.store.image_path(job["id"])
-            if not path.is_file():
-                continue
-            visible_jobs.append((job, path))
-        for job, path in visible_jobs[page * 30 : (page + 1) * 30]:
-            try:
-                encoded = base64.b64encode(await asyncio.to_thread(path.read_bytes)).decode()
-            except OSError:
-                continue
-            images.append(
-                {
-                    "image": encoded,
-                    "prompt": job.get("original_prompt", ""),
-                    "model": job.get("request", {}).get("model", ""),
-                    "created": job.get("created", 0),
-                }
+        if view not in ("", "ranking", "gallery", "presets"):
+            return error_response("未知的图库页面", status_code=400)
+        owner = "dashboard:" + hashlib.sha256(web_request.username.encode()).hexdigest()
+        presets = self._load_presets() if view in ("", "presets") else []
+        result = await asyncio.to_thread(library_page, self.store, view, page, owner, presets)
+        return json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def library_image(self):
+        """Serve one authorized library asset without blocking the chat event loop.
+
+        Returns:
+            A card thumbnail, full preview, file download or an HTTP error.
+        """
+        if not web_request.username:
+            return error_response("请先登录 Dashboard", status_code=401)
+        try:
+            return await asyncio.to_thread(self._library_image_response)
+        except (OSError, ValueError, PILImage.DecompressionBombError):
+            return error_response("图片不可用", status_code=404)
+
+    def _library_image_response(self):
+        """Recheck access before using any cached bytes or file validators.
+
+        Returns:
+            The requested media response for the current dashboard user.
+
+        Raises:
+            OSError: The file has disappeared or cannot be decoded.
+        """
+        query = web_request.query
+        view = query.get("view")
+        item_id = query.get("id")
+        kind = query.get("kind", "thumbnail")
+        if not item_id or kind not in ("thumbnail", "original", "download"):
+            return error_response("图片参数无效", status_code=400)
+        if view == "gallery":
+            owner = "dashboard:" + hashlib.sha256(web_request.username.encode()).hexdigest()
+            with self.store.connect() as db:
+                visible = db.execute(
+                    f"SELECT 1 FROM jobs WHERE id=? AND {VISIBLE_JOBS}", (item_id, owner)
+                ).fetchone()
+            if not visible:
+                return error_response("图片不可用", status_code=404)
+            path = self.store.image_path(item_id)
+        elif view == "presets":
+            family = query.get("family")
+            preset = next(
+                (p for p in self._load_presets() if p.family == family and p.id == item_id), None
             )
-        presets = []
-        for preset in self._load_presets() if view in ("", "presets") else []:
+            if not preset:
+                return error_response("图片不可用", status_code=404)
             path = self.store.preview_path(preset)
-            try:
-                preview = (
-                    base64.b64encode(await asyncio.to_thread(path.read_bytes)).decode()
-                    if path.is_file()
-                    else ""
-                )
-            except OSError:
-                preview = ""
-            presets.append(
-                {
-                    "id": preset.id,
-                    "family": preset.family,
-                    "name": preset.name,
-                    "model": preset.model,
-                    "artist_prompt": preset.artist_prompt,
-                    "negative_prompt": preset.negative_prompt,
-                    "description": preset.description,
-                    "preview_prompt": preset.preview_prompt,
-                    "preview_size": preset.preview_size,
-                    "image": preview,
-                }
+        else:
+            return error_response("图片来源无效", status_code=400)
+        if kind == "thumbnail":
+            stat = path.stat()
+            revision = f"{stat.st_mtime_ns:x}-{stat.st_size:x}-{stat.st_ino:x}"
+            etag = f'"thumb-1-{path.stem}-{revision}"'
+            headers = {"Cache-Control": "private, no-cache", "ETag": etag}
+            if getattr(web_request, "headers", {}).get("if-none-match") == etag:
+                return Response(status_code=304, headers=headers)
+            return json_response(
+                {"image": thumbnail(path, revision), "format": "jpeg"}, headers=headers
+            )
+
+        # Provider files keep their original encoding even when stored with a .png suffix.
+        with PILImage.open(path, formats=("PNG", "JPEG", "WEBP")) as image:
+            fmt = image.format.lower()
+        headers = {"Cache-Control": "private, no-store"}
+        if kind == "download":
+            name = "nai-image" if view == "gallery" else "nai-preset-preview"
+            suffix = "jpg" if fmt == "jpeg" else fmt
+            return file_response(
+                path, filename=f"{name}.{suffix}", content_type=f"image/{fmt}", headers=headers
             )
         return json_response(
-            {
-                "rankings": rankings,
-                "images": images,
-                "presets": presets,
-                "has_more": len(visible_jobs) > (page + 1) * 30,
-            }
+            {"image": base64.b64encode(path.read_bytes()).decode("ascii"), "format": fmt},
+            headers=headers,
         )
 
     async def save_library_preset(self):

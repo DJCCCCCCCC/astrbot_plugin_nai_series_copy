@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 APNG_COVER_KEY = "apng_cover"
+VISIBLE_JOBS = "(json_extract(value, '$.origin') IS NOT 'canvas' OR owner = ?)"
 
 
 class Store:
@@ -16,6 +17,8 @@ class Store:
         root.mkdir(parents=True, exist_ok=True)
         self.previews = root / "previews"
         self.previews.mkdir(exist_ok=True)
+        self.outputs = root / "outputs"
+        self.outputs.mkdir(exist_ok=True)
         self.database = root / "state.sqlite3"
         with self.connect() as db:
             db.execute(
@@ -25,6 +28,7 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, created REAL NOT NULL, value TEXT NOT NULL)"
             )
             db.execute("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner, created)")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_gallery ON jobs(created DESC, id DESC)")
             db.execute(
                 "CREATE TABLE IF NOT EXISTS usage (job_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL)"
             )
@@ -137,9 +141,7 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def image_path(self, task_id):
-        folder = self.root / "outputs"
-        folder.mkdir(exist_ok=True)
-        return folder / (hashlib.sha256(task_id.encode()).hexdigest() + ".png")
+        return self.outputs / (hashlib.sha256(task_id.encode()).hexdigest() + ".png")
 
     def apng_path(self, task_id):
         return self.image_path(task_id).with_suffix(".apng.png")

@@ -132,6 +132,7 @@
       <p id="preset-feedback" class="panel-status" role="status"></p>
       <div class="library-grid" data-results></div>
       <p class="panel-status" data-library-status role="status"></p>
+      <button type="button" class="load-more" hidden>加载更多</button>
     </section>
     <section id="panel-apng" role="tabpanel" aria-labelledby="tab-apng" tabindex="0" hidden>
       <header>
@@ -165,10 +166,11 @@
     <div class="library-preview-toolbar">
       <h2 id="library-preview-title">图片预览</h2>
       <div class="library-actions">
-        <a download>下载</a>
-        <button type="button" autofocus>关闭</button>
+        <button type="button" id="preview-download">下载</button>
+        <button type="button" id="preview-close">关闭</button>
       </div>
     </div>
+    <p class="panel-status" role="status"></p>
   </dialog>
   <script type="module" src="./app.js"></script>
   <script type="module" src="./library.js"></script>

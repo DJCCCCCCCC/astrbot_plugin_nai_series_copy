@@ -5,12 +5,11 @@ const tablist = document.querySelector('[role="tablist"]');
 const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
 const compactLayout = matchMedia('(max-width: 760px)');
 const loaded = new Set();
-const loading = new Set();
-const gallery = document.querySelector('#panel-gallery');
-const loadMore = gallery.querySelector('.load-more');
+const loading = new Map();
 const previewDialog = document.querySelector('#library-preview');
 const previewImage = document.createElement('img');
-const previewDownload = previewDialog.querySelector('a');
+const previewDownload = document.querySelector('#preview-download');
+const previewStatus = previewDialog.querySelector('.panel-status');
 const presetPanel = document.querySelector('#panel-presets');
 const presetForm = document.querySelector('#preset-editor');
 const presetNew = document.querySelector('#preset-new');
@@ -24,31 +23,99 @@ const inheritNegative = presetForm.elements.namedItem('inherit_negative');
 const presetNegative = presetForm.elements.namedItem('negative_prompt');
 let editedPreset;
 let editorLauncher;
-let galleryPage = 0;
+let activePreview;
 
-previewDialog.querySelector('button').addEventListener('click', () => previewDialog.close());
-previewDownload.addEventListener('click', downloadImage);
+// The bridge passes JSON through the parent frame. Only request nearby cards.
+const pendingCovers = new Set();
+let activeCovers = 0;
+const coverObserver = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (isIntersecting) pendingCovers.add(target);
+    else pendingCovers.delete(target);
+  }
+  loadThumbnails();
+}, { rootMargin: '180px 0px' });
+
+function loadThumbnails() {
+  for (const cover of pendingCovers) {
+    if (activeCovers >= 4) break;
+    pendingCovers.delete(cover);
+    if (!cover.isConnected || cover.closest('[hidden]')) continue;
+    coverObserver.unobserve(cover);
+    activeCovers++;
+    cover.disabled = true;
+    cover.textContent = '加载中…';
+    cover.classList.remove('retry');
+    bridge.apiGet('library/image', { ...cover.dataset, kind: 'thumbnail' })
+      .then(async result => {
+        if (!cover.isConnected) return;
+        const image = new Image();
+        image.alt = cover.getAttribute('aria-label');
+        image.decoding = 'async';
+        image.src = `data:image/${result.format};base64,${result.image}`;
+        await image.decode();
+        cover.replaceChildren(image);
+        cover.onclick = () => openPreview(cover);
+      })
+      .catch(() => {
+        cover.textContent = '缩略图加载失败，点击重试';
+        cover.classList.add('retry');
+        cover.onclick = () => {
+          pendingCovers.add(cover);
+          loadThumbnails();
+        };
+      })
+      .finally(() => {
+        cover.disabled = false;
+        activeCovers--;
+        loadThumbnails();
+      });
+  }
+}
+
+document.querySelector('#preview-close').addEventListener('click', () => previewDialog.close());
 previewDialog.addEventListener('close', () => {
   if (previewDialog.open) return;
+  activePreview = null;
   previewImage.remove();
   previewImage.removeAttribute('src');
-  previewDownload.removeAttribute('href');
 });
 
-function downloadImage(event) {
-  event.preventDefault();
-  const link = event.currentTarget;
-  const [header, base64] = link.getAttribute('href').split(',');
-  const bytes = Uint8Array.from(atob(base64), character => character.charCodeAt(0));
-  const url = URL.createObjectURL(new Blob([bytes], { type: header.slice(5, -7) }));
-  const file = document.createElement('a');
-  file.href = url;
-  file.download = link.download;
-  file.hidden = true;
-  link.after(file);
-  file.click();
-  file.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+async function openPreview(cover) {
+  const request = { ...cover.dataset };
+  activePreview = request;
+  const thumbnail = cover.querySelector('img');
+  previewImage.alt = cover.getAttribute('aria-label');
+  previewStatus.textContent = '正在加载原图…';
+  if (thumbnail) {
+    previewImage.src = thumbnail.src;
+    previewDialog.append(previewImage);
+  }
+  previewDownload.onclick = () => downloadImage(previewDownload, request);
+  previewDialog.showModal();
+  document.querySelector('#preview-close').focus({ preventScroll: true });
+  try {
+    const result = await bridge.apiGet('library/image', { ...request, kind: 'original' });
+    if (activePreview !== request || !previewDialog.open) return;
+    previewImage.src = `data:image/${result.format};base64,${result.image}`;
+    previewDialog.append(previewImage);
+    previewStatus.textContent = '';
+  } catch {
+    if (activePreview === request) previewStatus.textContent = '原图加载失败，请关闭后重试。';
+  }
+}
+
+async function downloadImage(button, params) {
+  button.disabled = true;
+  button.textContent = '下载中…';
+  try {
+    await bridge.download('library/image', { ...params, kind: 'download' });
+    button.textContent = '下载';
+  } catch {
+    button.textContent = '重试下载';
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderRanking(panel, period, rows) {
@@ -100,33 +167,24 @@ function appendCards(grid, rows) {
       caption.append(detail);
     }
     if (row.image) {
-      // Gallery images retain the provider's format. Saved preset previews are PNG.
-      let format = 'png';
-      if (row.image.startsWith('/9j/')) format = 'jpeg';
-      if (row.image.startsWith('UklGR')) format = 'webp';
-      const image = document.createElement('img');
-      image.src = `data:image/${format};base64,${row.image}`;
-      image.alt = row.name || row.prompt || '生成图片';
-      image.loading = 'lazy';
-      card.append(image);
+      const cover = document.createElement('button');
+      cover.type = 'button';
+      cover.className = 'card-cover';
+      cover.setAttribute('aria-label', `放大预览 ${title.textContent}`);
+      cover.dataset.view = row.family ? 'presets' : 'gallery';
+      cover.dataset.id = row.id;
+      if (row.family) cover.dataset.family = row.family;
+      card.append(cover);
+      coverObserver.observe(cover);
 
       const enlarge = document.createElement('button');
       enlarge.type = 'button';
       enlarge.textContent = '放大预览';
-      const download = document.createElement('a');
+      enlarge.addEventListener('click', () => openPreview(cover));
+      const download = document.createElement('button');
+      download.type = 'button';
       download.textContent = '下载';
-      download.href = image.src;
-      const filename = row.name ? 'nai-preset-preview' : 'nai-image';
-      download.download = `${filename}.${format === 'jpeg' ? 'jpg' : format}`;
-      download.addEventListener('click', downloadImage);
-      enlarge.addEventListener('click', () => {
-        previewImage.src = image.src;
-        previewImage.alt = image.alt;
-        previewDownload.href = download.href;
-        previewDownload.download = download.download;
-        previewDialog.append(previewImage);
-        previewDialog.showModal();
-      });
+      download.addEventListener('click', () => downloadImage(download, cover.dataset));
       actions.append(enlarge, download);
     } else {
       const placeholder = document.createElement('p');
@@ -149,14 +207,18 @@ function appendCards(grid, rows) {
   }
 }
 
-async function loadView(view, panel) {
-  if (loaded.has(view) || loading.has(view)) return;
-  loading.add(view);
+async function loadView(view, panel, page = 0) {
+  if ((!page && loaded.has(view)) || loading.has(view)) return;
+  const request = { view, page };
+  loading.set(view, request);
+  const more = panel.querySelector('.load-more');
+  if (more) more.disabled = true;
   const status = panel.querySelector('[data-library-status]');
   status.textContent = '正在加载…';
   try {
     await bridge.ready();
-    const data = await bridge.apiGet('library', { view });
+    const data = await bridge.apiGet('library', request);
+    if (loading.get(view) !== request) return;
     if (view === 'ranking') {
       const periods = panel.querySelector('.periods');
       periods.onclick = event => {
@@ -167,25 +229,36 @@ async function loadView(view, panel) {
     } else {
       const grid = panel.querySelector('[data-results]');
       const rows = view === 'gallery' ? data.images : data.presets;
-      grid.replaceChildren();
-      appendCards(grid, rows);
-      status.textContent = rows.length ? '' : view === 'gallery' ? '暂无保存的图片' : '暂无预设';
-      if (view === 'gallery') {
-        galleryPage = 0;
-        loadMore.hidden = !data.has_more;
-      } else {
-        presetNew.disabled = false;
+      if (!page) {
+        for (const cover of grid.querySelectorAll('.card-cover')) {
+          coverObserver.unobserve(cover);
+          pendingCovers.delete(cover);
+        }
+        grid.replaceChildren();
       }
+      appendCards(grid, rows);
+      status.textContent = grid.childElementCount ? '' : view === 'gallery' ? '暂无保存的图片' : '暂无预设';
+      more.hidden = !data.has_more;
+      more.onclick = () => loadView(view, panel, page + 1);
+      if (view === 'presets') presetNew.disabled = false;
     }
     loaded.add(view);
   } catch {
+    if (loading.get(view) !== request) return;
+    if (page) {
+      status.textContent = '加载失败，请重试。';
+      return;
+    }
     const retry = document.createElement('button');
     retry.type = 'button';
     retry.textContent = '重试';
     retry.addEventListener('click', () => loadView(view, panel));
     status.replaceChildren('加载失败。', retry);
   } finally {
-    loading.delete(view);
+    if (loading.get(view) === request) {
+      loading.delete(view);
+      if (more) more.disabled = false;
+    }
   }
 }
 
@@ -246,13 +319,24 @@ presetForm.addEventListener('submit', async event => {
   presetCancel.disabled = true;
   presetStatus.textContent = '正在保存…';
   try {
-    await bridge.apiPost('library/presets/save', payload);
+    const saved = await bridge.apiPost('library/presets/save', payload);
     closePresetEditor();
-    presetNew.focus();
     presetFeedback.textContent = '预设已保存';
+    // Editing text does not change the preview file or the order of the cards.
+    if (editedPreset) {
+      Object.assign(editedPreset, payload);
+      const card = editorLauncher.closest('article');
+      card.querySelector('strong').textContent = payload.name;
+      card.querySelector('.card-caption p').textContent = payload.description || payload.model;
+      const cover = card.querySelector('.card-cover');
+      if (cover) cover.setAttribute('aria-label', `放大预览 ${payload.name}`);
+    } else if (presetPanel.querySelector('.load-more').hidden) {
+      appendCards(presetPanel.querySelector('[data-results]'), [{ ...payload, id: saved.id }]);
+      presetPanel.querySelector('[data-library-status]').textContent = '';
+    } else {
+      presetFeedback.textContent = '预设已保存，可在预设库末页查看。';
+    }
     document.dispatchEvent(new Event('presets-changed'));
-    loaded.delete('presets');
-    await loadView('presets', presetPanel);
   } catch (error) {
     presetStatus.textContent = error.message || '保存失败，请重试。';
   } finally {
@@ -285,6 +369,7 @@ for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab));
 document.addEventListener('canvas-generated', () => {
   for (const view of ['ranking', 'gallery']) {
     loaded.delete(view);
+    loading.delete(view);
     const panel = document.getElementById(`panel-${view}`);
     if (!panel.hidden) loadView(view, panel);
   }
@@ -303,22 +388,4 @@ tablist.addEventListener('keydown', event => {
   event.preventDefault();
   target.focus();
   selectTab(target);
-});
-
-loadMore.addEventListener('click', async () => {
-  loadMore.disabled = true;
-  loadMore.textContent = '正在加载…';
-  const status = gallery.querySelector('.panel-status');
-  try {
-    const data = await bridge.apiGet('library', { view: 'gallery', page: galleryPage + 1 });
-    appendCards(gallery.querySelector('[data-results]'), data.images);
-    galleryPage++;
-    loadMore.hidden = !data.has_more;
-    status.textContent = '';
-  } catch {
-    status.textContent = '加载失败，请重试。';
-  } finally {
-    loadMore.disabled = false;
-    loadMore.textContent = '加载更多';
-  }
 });

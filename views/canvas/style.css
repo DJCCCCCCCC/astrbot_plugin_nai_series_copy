@@ -209,7 +209,7 @@ summary { cursor: pointer; font-size: 14px; font-weight: 650; color: var(--accen
   border: 1px solid var(--border);
   border-radius: 12px;
 }
-.library-grid img, .card-placeholder {
+.library-grid img, .card-placeholder, .card-cover {
   display: block;
   width: 100%;
   aspect-ratio: 4 / 3;
@@ -217,6 +217,11 @@ summary { cursor: pointer; font-size: 14px; font-weight: 650; color: var(--accen
   background: var(--track);
 }
 .card-placeholder { display: grid; place-items: center; color: var(--muted); margin: 0; }
+.card-cover { border: 0; padding: 0; color: var(--muted); font-size: 13px; cursor: zoom-in; }
+.card-cover:focus-visible { outline-offset: -3px; }
+.card-cover:disabled { opacity: 1; }
+.card-cover.retry { cursor: pointer; color: var(--accent-text); }
+.card-cover img { height: 100%; }
 .card-caption { padding: 12px 14px; overflow-wrap: anywhere; }
 .card-caption p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .library-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -285,6 +290,7 @@ summary { cursor: pointer; font-size: 14px; font-weight: 650; color: var(--accen
   margin-bottom: 12px;
 }
 .library-preview-toolbar h2 { margin: 0; font-size: 18px; }
+#library-preview .panel-status { text-align: center; }
 #library-preview img {
   display: block;
   max-width: 100%;
