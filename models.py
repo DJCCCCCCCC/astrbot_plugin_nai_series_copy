@@ -11,6 +11,16 @@ from typing import Any
 GENERATION_SIZE_STEP = 64
 GENERATION_MAX_SIDE = 2048
 GENERATION_MAX_PIXELS = 2097152
+GENERATION_DEFAULTS = {
+    "steps": 28,
+    "scale": 5.0,
+    "cfg_rescale": 0.0,
+    "sampler": "k_euler_ancestral",
+    "noise_schedule": "karras",
+    "seed": None,
+    "sm": False,
+    "sm_dyn": False,
+}
 
 MODEL_ALIASES = {
     "nai4": "nai-diffusion-4-5-full",
@@ -87,6 +97,53 @@ def reference_strength_max(model: str) -> float:
     return 5.0 if model_family(model) == "nai5" else 1.0
 
 
+def generation_parameters(values: dict) -> dict:
+    """Parse optional sampling overrides from settings, chat or the canvas.
+
+    Args:
+        values: Input fields, including any unrelated preset or command fields.
+
+    Returns:
+        Typed overrides without blank fields. Zero and false remain explicit.
+
+    Raises:
+        ValueError: A field is invalid or outside the accepted range.
+    """
+    result = {}
+    for key in GENERATION_DEFAULTS:
+        value = values.get(key)
+        if isinstance(value, str):
+            value = value.strip()
+        if value is None or value == "":
+            continue
+        if key in ("steps", "seed"):
+            low, high, label = (1, 28, "步数") if key == "steps" else (0, 2**32 - 1, "种子")
+            if not re.fullmatch(r"[0-9]{1,10}", str(value)) or not low <= int(value) <= high:
+                raise ValueError(f"{label}必须是 {low}-{high} 的整数")
+            value = int(value)
+        elif key in ("scale", "cfg_rescale"):
+            low, label = (1, "CFG") if key == "scale" else (0, "CFG Rescale")
+            try:
+                if isinstance(value, bool):
+                    raise ValueError
+                value = float(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{label} 必须是有效数字") from None
+            if not low <= value <= 20:
+                raise ValueError(f"{label} 必须在 {low}-20 之间")
+        elif key in ("sampler", "noise_schedule"):
+            if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", value):
+                raise ValueError("采样器或噪声调度无效")
+        elif not isinstance(value, bool):
+            raise ValueError("SMEA 和动态 SMEA 必须是开关值")
+        result[key] = value
+    if result.get("sm_dyn"):
+        result["sm"] = True
+    elif result.get("sm") is False:
+        result["sm_dyn"] = False
+    return result
+
+
 @dataclass(frozen=True)
 class Preset:
     id: str
@@ -97,6 +154,25 @@ class Preset:
     preview_prompt: str = "solo, 1girl, portrait, looking at viewer"
     preview_size: str = "832x1216"
     description: str = ""
+    steps: int | str | None = None
+    scale: float | str | None = None
+    cfg_rescale: float | str | None = None
+    sampler: str | None = None
+    noise_schedule: str | None = None
+    seed: int | str | None = None
+    sm: bool = False
+    sm_dyn: bool = False
+
+    @property
+    def parameters(self) -> dict:
+        """Return the sampling overrides for this preset.
+
+        Returns:
+            The fields to apply on top of model defaults.
+        """
+        return {
+            key: getattr(self, key) for key in GENERATION_DEFAULTS if getattr(self, key) is not None
+        }
 
     @property
     def family(self) -> str:
@@ -127,6 +203,9 @@ class GenerationRequest:
     precise_reference_image: str = field(default="", repr=False)
     request_mode: str = ""
     character_prompts: tuple[str, ...] = ()
+    seed: int | None = None
+    sm: bool = False
+    sm_dyn: bool = False
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,120}", self.model):
@@ -142,10 +221,16 @@ class GenerationRequest:
             raise ValueError("图片面积不得超过 2097152 像素")
         if type(self.steps) is not int or not 1 <= self.steps <= 28:
             raise ValueError("步数必须是 1-28 的整数")
-        if not 1 <= self.scale <= 20 or not 0 <= self.cfg_rescale <= 20:
-            raise ValueError("steps/CFG/rescale 参数超出范围")
-        object.__setattr__(self, "sampler", self.sampler.strip())
-        object.__setattr__(self, "noise_schedule", self.noise_schedule.strip())
+        if self.seed is not None and type(self.seed) is not int:
+            raise ValueError("种子必须是整数")
+        parameters = generation_parameters(vars(self))
+        if GENERATION_DEFAULTS.keys() - parameters.keys() - {"seed"}:
+            raise ValueError("生图参数不能为空")
+        for key, value in parameters.items():
+            object.__setattr__(self, key, value)
+        if self.action == "img2img":
+            object.__setattr__(self, "sm", False)
+            object.__setattr__(self, "sm_dyn", False)
         if self.action not in ("generate", "img2img"):
             raise ValueError("不支持的生成模式")
         if not isinstance(self.character_prompts, (list, tuple)):
@@ -266,6 +351,14 @@ def parse_presets(value: Any) -> list[Preset]:
         ).strip()
         if not name:
             raise ValueError("预设名称不能为空")
+        try:
+            overrides = generation_parameters(item)
+        except ValueError:
+            # Keep malformed settings editable without disabling unrelated presets.
+            # The selected preset is validated again before any request is queued.
+            overrides = {
+                key: item[key] for key in GENERATION_DEFAULTS if item.get(key) not in (None, "")
+            }
         result.append(
             Preset(
                 id=preset_id,
@@ -280,6 +373,7 @@ def parse_presets(value: Any) -> list[Preset]:
                 ).strip(),
                 preview_size=str(item.get("preview_size") or "832x1216").strip(),
                 description=str(item.get("description") or "").strip(),
+                **overrides,
             )
         )
     identities = [(p.family, p.id.casefold()) for p in result]

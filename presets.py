@@ -9,9 +9,11 @@ from dataclasses import asdict
 
 from .commands import resolve_size
 from .models import (
+    GENERATION_DEFAULTS,
     GenerationRequest,
     Preset,
     find_preset,
+    generation_parameters,
     model_family,
     normalize_model,
     parse_presets,
@@ -23,9 +25,12 @@ PRESET_HELP = (
     "管理共享预设（仅 AstrBot 管理员）\n"
     "/nai预设 添加 nai5 柔光 --画师 soft lighting, watercolor --负面 blurry\n"
     "/nai预设 修改 nai5 柔光 --改名 水彩 --说明 适合风景\n"
+    "/nai预设 修改 nai5 水彩 --步数 28 --CFG 5 --CFG重缩放 0.3 --种子 42\n"
+    "/nai预设 修改 nai5 水彩 --采样器 k_euler_ancestral --噪声调度 karras --SMEA 关 --动态SMEA 关\n"
     "/nai预设 删除 nai5 水彩\n"
     "模型族可选 nai4 或 nai5，修改和删除也可用预设 ID。删除需按提示确认。\n"
     "修改只更新指定字段。可用 --画师、--负面、--说明、--试画、--尺寸。\n"
+    "生图参数可填“默认”恢复继承。--种子 默认 恢复随机。动态 SMEA 开启时会同时开启 SMEA。\n"
     "新增时省略负面词，或设置 --负面 默认，可沿用模型负面词。--负面 清空 将预设负面词设为空。"
 )
 
@@ -83,6 +88,15 @@ def manage_preset(config: dict, store: Store, text: str) -> str:
         "试画": "preview_prompt",
         "尺寸": "preview_size",
         "改名": "name",
+        "步数": "steps",
+        "cfg": "scale",
+        "cfg重缩放": "cfg_rescale",
+        "cfg-rescale": "cfg_rescale",
+        "采样器": "sampler",
+        "噪声调度": "noise_schedule",
+        "种子": "seed",
+        "smea": "sm",
+        "动态smea": "sm_dyn",
     }
     if not options:
         raise ValueError(
@@ -91,18 +105,26 @@ def manage_preset(config: dict, store: Store, text: str) -> str:
     changes = {}
     for option in options:
         pair = option.split(maxsplit=1)
-        if len(pair) != 2 or pair[0] not in fields:
+        if len(pair) != 2 or pair[0].lower() not in fields:
             raise ValueError("选项无效或缺少内容，请用 /nai预设 帮助 查看用法。")
-        key, value = fields[pair[0]], pair[1].strip()
+        key, value = fields[pair[0].lower()], pair[1].strip()
         if key in changes:
             raise ValueError(f"重复指定了 --{pair[0]}")
         if key == "name" and action == "添加":
             raise ValueError("添加时请直接填写预设名称，--改名 仅用于修改。")
-        if key == "negative_prompt" and value == "默认":
+        if key in ("sm", "sm_dyn"):
+            if value.lower() not in ("开", "开启", "true", "关", "关闭", "false", "默认"):
+                raise ValueError(f"--{pair[0]} 请填写 开 或 关")
+            value = value.lower() in ("开", "开启", "true")
+        elif value == "默认" and (key in GENERATION_DEFAULTS or key == "negative_prompt"):
+            value = None
+        elif key == "seed" and value == "随机":
             value = None
         elif key in ("artist_prompt", "negative_prompt", "description") and value == "清空":
             value = ""
         changes[key] = value
+    if changes.get("sm") is False and "sm_dyn" not in changes:
+        changes["sm_dyn"] = False
     data = {**asdict(preset), "family": family, **changes}
     save_preset(config, store, data)
     return f"已{action} {family} 预设「{data['name']}」。可用 /预设 {family} {data['name']} 切换。"
@@ -150,6 +172,11 @@ def save_preset(config: dict, store: Store, data: dict) -> str:
     requested_id = data.get("id", "")
     if not isinstance(requested_id, str):
         raise ValueError("预设 ID 格式无效")
+    if requested_id and GENERATION_DEFAULTS.keys() - data.keys():
+        # An already open dashboard may submit only the original text fields.
+        current = find_preset(parse_presets(config.get("presets", [])), requested_id, family)
+        if current:
+            data = {**current.parameters, **data}
     preset = Preset(
         id=requested_id,
         name=name,
@@ -159,6 +186,7 @@ def save_preset(config: dict, store: Store, data: dict) -> str:
         description=data["description"].strip(),
         preview_prompt=data["preview_prompt"].strip(),
         preview_size=data["preview_size"].strip(),
+        **generation_parameters(data),
     )
     return _write_preset(config, store, preset)
 
@@ -204,6 +232,9 @@ def _write_preset(config: dict, store: Store, preset: Preset, *, delete: bool = 
             raise ValueError("预设名称或 ID 与现有预设冲突")
     updated = list(raw)
     entry = {"__template_key": family, **asdict(preset), "id": preset_id}
+    # Numeric config controls turn blanks into zero, which is a valid seed and rescale.
+    for key in ("steps", "scale", "cfg_rescale", "seed", "sampler", "noise_schedule"):
+        entry[key] = "" if entry[key] is None else str(entry[key])
     if existing:
         # Legacy entries may be strings or skipped placeholders, so indexes can differ.
         indexes = (i for i, value in enumerate(raw) if parse_presets([value]))

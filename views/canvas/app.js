@@ -60,6 +60,27 @@ const updatePresets = (selection = options.families[model.value].default_preset)
   const selected = presets.find(item => item.id === selection || item.name === selection);
   preset.value = selected?.id || '';
 };
+const samplingDefaults = {};
+const applySampling = (refresh = false) => {
+  const family = options.families[model.value];
+  const selected = family.presets.find(item => item.id === preset.value);
+  // Refresh only changed defaults when the library saves a preset.
+  for (const key of ['steps', 'scale', 'cfg_rescale', 'sampler', 'noise_schedule', 'seed']) {
+    const value = selected?.[key] ?? family[key] ?? '';
+    if (!refresh || value !== samplingDefaults[key]) {
+      document.getElementById(key).value = value;
+      samplingDefaults[key] = value;
+    }
+  }
+  const sm = selected?.sm ?? family.sm ?? false;
+  const dynamic = selected?.sm_dyn ?? family.sm_dyn ?? false;
+  if (!refresh || sm !== samplingDefaults.sm || dynamic !== samplingDefaults.sm_dyn) {
+    document.querySelector('#sm').checked = sm || dynamic;
+    document.querySelector('#sm_dyn').checked = dynamic;
+    samplingDefaults.sm = sm;
+    samplingDefaults.sm_dyn = dynamic;
+  }
+};
 try {
   options = await bridge.apiGet('canvas/options');
   for (const site of options.image_endpoints) {
@@ -76,12 +97,12 @@ try {
   if (!options.translator_enabled) translator.options[0].text = '翻译未启用';
   for (const name of options.translators) translator.add(new Option(name, name));
   const updateModel = () => {
-    const family = options.families[model.value];
     updatePresets();
-    for (const key of ['steps', 'scale', 'cfg_rescale', 'sampler', 'noise_schedule']) document.getElementById(key).value = family[key];
+    applySampling();
     updateReference();
   };
   model.addEventListener('change', updateModel);
+  preset.addEventListener('change', () => applySampling());
   referenceType.addEventListener('change', updateReference);
   const updateTranslator = () => { translator.disabled = raw.checked || !options.translator_enabled; updateReference(); };
   raw.addEventListener('change', updateTranslator);
@@ -93,6 +114,7 @@ try {
       const selection = preset.value;
       options.families = refreshed.families;
       updatePresets(selection);
+      applySampling(selection === preset.value);
       updateReference();
     } catch {
       console.warn('Could not refresh canvas presets.');
@@ -152,6 +174,9 @@ form.addEventListener('submit', async (event) => {
     cfg_rescale: document.querySelector('#cfg_rescale').valueAsNumber,
     sampler: document.querySelector('#sampler').value,
     noise_schedule: document.querySelector('#noise_schedule').value,
+    seed: document.querySelector('#seed').value === '' ? null : document.querySelector('#seed').valueAsNumber,
+    sm: document.querySelector('#sm').checked,
+    sm_dyn: document.querySelector('#sm_dyn').checked,
   };
   busy = true; button.disabled = true; imageEndpoint.disabled = true; updateReference();
   status.textContent = '正在提交任务…';

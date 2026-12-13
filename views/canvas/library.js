@@ -21,9 +21,32 @@ const presetFeedback = document.querySelector('#preset-feedback');
 const presetModel = presetForm.elements.namedItem('model');
 const inheritNegative = presetForm.elements.namedItem('inherit_negative');
 const presetNegative = presetForm.elements.namedItem('negative_prompt');
+const presetParameters = document.querySelector('#preset-parameters');
 let editedPreset;
 let editorLauncher;
 let activePreview;
+
+// Use the canvas controls and validation ranges in both forms.
+for (const source of document.querySelectorAll('#form .sampling')) {
+  const row = source.cloneNode(true);
+  for (const label of row.querySelectorAll('label[for]')) label.htmlFor = `preset-${label.htmlFor}`;
+  for (const input of row.querySelectorAll('input')) {
+    input.name = input.id;
+    input.id = `preset-${input.id}`;
+    if (input.required) input.placeholder = '沿用模型';
+    input.required = false;
+  }
+  presetParameters.append(row);
+}
+for (const group of document.querySelectorAll('.smea-switches')) {
+  const [sm, dynamic] = group.querySelectorAll('input');
+  dynamic.addEventListener('change', () => {
+    if (dynamic.checked) sm.checked = true;
+  });
+  sm.addEventListener('change', () => {
+    if (!sm.checked) dynamic.checked = false;
+  });
+}
 
 // The bridge passes JSON through the parent frame. Only request nearby cards.
 const pendingCovers = new Set();
@@ -270,7 +293,13 @@ function openPresetEditor(preset, launcher) {
   editedPreset = preset;
   editorLauncher = launcher;
   presetForm.reset();
-  presetForm.querySelector('details').open = false;
+  for (const section of presetForm.querySelectorAll('details')) {
+    section.open = section === presetParameters;
+  }
+  for (const input of presetParameters.querySelectorAll('input')) {
+    if (input.type === 'checkbox') input.checked = preset?.[input.name] ?? false;
+    else input.value = preset?.[input.name] ?? '';
+  }
   presetModel.querySelector('[data-existing-model]')?.remove();
   if (preset) {
     for (const name of ['name', 'artist_prompt', 'negative_prompt', 'description', 'preview_prompt', 'preview_size']) {
@@ -314,6 +343,11 @@ presetForm.addEventListener('submit', async event => {
   payload.family = editedPreset?.family ?? (payload.model.startsWith('nai-diffusion-4-') ? 'nai4' : 'nai5');
   if (editedPreset) payload.id = editedPreset.id;
   if (inheritNegative.checked) payload.negative_prompt = null;
+  for (const input of presetParameters.querySelectorAll('input')) {
+    if (input.type === 'checkbox') payload[input.name] = input.checked;
+    else if (input.type === 'number') payload[input.name] = input.value === '' ? null : input.valueAsNumber;
+    else payload[input.name] = input.value.trim() || null;
+  }
   presetFields.disabled = true;
   presetSave.disabled = true;
   presetCancel.disabled = true;
@@ -322,7 +356,7 @@ presetForm.addEventListener('submit', async event => {
     const saved = await bridge.apiPost('library/presets/save', payload);
     closePresetEditor();
     presetFeedback.textContent = '预设已保存';
-    // Editing text does not change the preview file or the order of the cards.
+    // Preset edits do not change the preview file or the order of the cards.
     if (editedPreset) {
       Object.assign(editedPreset, payload);
       const card = editorLauncher.closest('article');

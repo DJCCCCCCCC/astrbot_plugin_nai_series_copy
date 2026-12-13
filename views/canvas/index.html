@@ -39,7 +39,26 @@
         <div class="fields"><div><label for="model">模型</label><select id="model"><option value="nai4">NAI 4.5</option><option value="nai5">NAI 5</option></select></div>
         <div><label for="size">尺寸</label><select id="size"><option value="1024x1024">方图（1024×1024）</option><option value="768x1280">长竖图（768×1280）</option><option value="1280x768">长横图（1280×768）</option><option value="1024x1536">大竖图（1024×1536）</option><option value="1536x1024">大横图（1536×1024）</option><option value="832x1216">竖图（832×1216）</option><option value="1216x832">横图（1216×832）</option></select></div></div>
         <div class="fields"><div><label for="preset">画师预设</label><select id="preset"><option value="">不使用预设</option></select></div><div><label for="translator">翻译模型</label><select id="translator"><option value="">从首选连接开始</option></select></div></div>
-        <div class="fields"><div><label for="steps">步数</label><input type="number" id="steps" min="1" max="28" step="1" required></div><div><label for="scale">CFG</label><input type="number" id="scale" min="1" max="20" step="0.1" required></div></div>
+        <div class="fields sampling">
+          <div><label for="steps">步数</label><input type="number" id="steps" min="1" max="28" step="1" required></div>
+          <div><label for="scale">CFG</label><input type="number" id="scale" min="1" max="20" step="any" required></div>
+        </div>
+        <details>
+          <summary>更多参数</summary>
+          <div class="fields sampling">
+            <div><label for="cfg_rescale">CFG Rescale</label><input type="number" id="cfg_rescale" min="0" max="20" step="any" required></div>
+            <div><label for="seed">种子</label><input type="number" id="seed" min="0" max="4294967295" step="1" placeholder="随机"></div>
+          </div>
+          <div class="fields sampling">
+            <div><label for="sampler">采样器</label><input id="sampler" maxlength="80" pattern="[a-zA-Z0-9_\-]+" required></div>
+            <div><label for="noise_schedule">噪声调度</label><input id="noise_schedule" maxlength="80" pattern="[a-zA-Z0-9_\-]+" required></div>
+          </div>
+          <div class="sampling smea-switches">
+            <label class="check"><input type="checkbox" id="sm"> SMEA</label>
+            <label class="check"><input type="checkbox" id="sm_dyn"> 动态 SMEA</label>
+          </div>
+          <p class="mode-note">开启动态 SMEA 会同时开启 SMEA，实际支持情况取决于模型和生图站。</p>
+        </details>
         <fieldset class="reference-fields">
           <legend>普通参考图（可选）</legend>
           <p class="mode-note">使用视觉翻译模型描述图片，并结合画面描述生成提示词。</p>
@@ -60,7 +79,6 @@
           <button type="button" id="clear-reference">清除参考</button>
           <p class="mode-note">精准参考图会发送至生图服务，可能产生额外费用。</p>
         </fieldset>
-        <details><summary>更多参数</summary><div class="fields"><div><label for="sampler">采样器</label><input id="sampler" maxlength="80" pattern="[a-zA-Z0-9_-]+" required></div><div><label for="noise_schedule">噪声调度</label><input id="noise_schedule" maxlength="80" pattern="[a-zA-Z0-9_-]+" required></div></div><div class="fields"><div><label for="cfg_rescale">CFG Rescale</label><input type="number" id="cfg_rescale" min="0" max="20" step="0.1" required></div></div></details>
         <label class="check"><input type="checkbox" id="raw"> 使用原文，不翻译</label>
         <button id="submit" type="submit">生成图片</button>
         <p class="note">提交后会调用已配置的生图接口，可能产生费用。</p>
@@ -114,6 +132,10 @@
         <label class="check"><input type="checkbox" name="inherit_negative" checked> 使用模型默认负面词</label>
         <label for="preset-description">说明</label>
         <input id="preset-description" name="description" maxlength="1000">
+        <details id="preset-parameters" open>
+          <summary>生图参数</summary>
+          <p class="mode-note">留空沿用模型设置。种子留空时每次随机，填入 0 至 4294967295 可固定种子。</p>
+        </details>
         <details>
           <summary>试画设置</summary>
           <label for="preset-preview-prompt">试画提示词</label>

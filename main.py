@@ -33,10 +33,12 @@ from .commands import generation_args, resolve_size
 from .gallery import library_page, render_gallery, save_preview, thumbnail
 from .llm_library import character_prompt, list_options, save_character
 from .models import (
+    GENERATION_DEFAULTS,
     GenerationRequest,
     Preset,
     SessionState,
     find_preset,
+    generation_parameters,
     model_family,
     normalize_model,
     parse_presets,
@@ -399,9 +401,18 @@ class NaiSeriesPlugin(Star):
             if preset and preset.negative_prompt is not None
             else str(self.config.get(f"negative_prompt_{family}", ""))
         )
-        steps = flags.get("steps", self.config.get(f"steps_{family}", 28))
-        if isinstance(steps, bool) or not re.fullmatch(r"\d+", str(steps)):
-            raise ValueError("步数必须是 1-28 的整数")
+        parameters = {
+            key: self.config.get(f"{key}_{family}", default)
+            for key, default in GENERATION_DEFAULTS.items()
+        }
+        if preset:
+            try:
+                parameters.update(generation_parameters(preset.parameters))
+            except ValueError as exc:
+                raise ValueError(f"预设「{preset.name}」参数有误，{exc}") from exc
+        parameters.update(generation_parameters(flags))
+        if "seed" in flags and flags["seed"] is None:
+            parameters["seed"] = None
         if any(isinstance(flags.get(key), bool) for key in ("strength", "noise")):
             raise ValueError("strength/noise 必须在 0-1 之间")
         positive = ", ".join(p for p in (artist.strip(), translated.strip()) if p)
@@ -414,17 +425,7 @@ class NaiSeriesPlugin(Star):
             negative_prompt=negative,
             width=width,
             height=height,
-            steps=int(steps),
-            scale=float(flags.get("scale", self.config.get(f"scale_{family}", 5))),
-            sampler=str(
-                flags.get("sampler", self.config.get(f"sampler_{family}", "k_euler_ancestral"))
-            ),
-            noise_schedule=str(
-                flags.get("noise_schedule", self.config.get(f"noise_schedule_{family}", "karras"))
-            ),
-            cfg_rescale=float(
-                flags.get("cfg_rescale", self.config.get(f"cfg_rescale_{family}", 0))
-            ),
+            **parameters,
             quality=False,
             action="img2img" if flags.get("img2img") else "generate",
             reference_id=flags.get("reference_id", ""),
@@ -604,7 +605,7 @@ class NaiSeriesPlugin(Star):
             raise ValueError("请提供 1-12000 字符的画面描述")
         preset = None if snapshot else self._preset(event, model, flags.get("preset"))
         draft = (
-            GenerationRequest(**{**snapshot, "request_mode": ""})
+            GenerationRequest(**{**snapshot, "request_mode": "", "seed": None})
             if snapshot
             else self._request(
                 model,
@@ -1023,13 +1024,16 @@ class NaiSeriesPlugin(Star):
         for family in ("nai4", "nai5"):
             model = self._model(family)
             families[family] = {
-                "presets": [{"id": p.id, "name": p.name} for p in presets if p.family == family],
+                "presets": [
+                    {"id": p.id, "name": p.name, **p.parameters}
+                    for p in presets
+                    if p.family == family
+                ],
                 "default_preset": str(self.config.get(f"default_preset_{family}", "")),
-                "steps": self.config.get(f"steps_{family}", 28),
-                "scale": self.config.get(f"scale_{family}", 5),
-                "cfg_rescale": self.config.get(f"cfg_rescale_{family}", 0),
-                "sampler": self.config.get(f"sampler_{family}", "k_euler_ancestral"),
-                "noise_schedule": self.config.get(f"noise_schedule_{family}", "karras"),
+                **{
+                    key: self.config.get(f"{key}_{family}", default)
+                    for key, default in GENERATION_DEFAULTS.items()
+                },
                 "reference_types": reference_types(model),
                 "reference_strength_max": reference_strength_max(model),
             }
@@ -1098,20 +1102,11 @@ class NaiSeriesPlugin(Star):
             ):
                 raise ValueError("翻译模型未配置")
             flags = {"size": size}
-            for key in ("steps", "scale", "cfg_rescale", "sampler", "noise_schedule"):
+            for key in GENERATION_DEFAULTS:
                 if key in data:
+                    if key != "seed" and (data[key] is None or not str(data[key]).strip()):
+                        raise ValueError(f"{key} 不能为空")
                     flags[key] = data[key]
-            for key in ("scale", "cfg_rescale"):
-                if key in flags and (
-                    isinstance(flags[key], bool) or not math.isfinite(float(flags[key]))
-                ):
-                    raise ValueError("CFG 参数必须是有效数字")
-            for key in ("sampler", "noise_schedule"):
-                if key in flags and (
-                    not isinstance(flags[key], str)
-                    or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", flags[key])
-                ):
-                    raise ValueError("采样器或噪声调度无效")
             owner = "dashboard:" + hashlib.sha256(username.encode()).hexdigest()
             reference_type = data.get("reference_type", "")
             reference_image = data.get("reference_image", "")
@@ -1998,7 +1993,16 @@ class NaiSeriesPlugin(Star):
         if not snapshot:
             yield event.plain_result("当前会话没有历史生图参数")
             return
-        text = f"上次实际请求\n模型: {snapshot['model']}\n尺寸: {snapshot['width']}x{snapshot['height']} | 步数: {snapshot['steps']} | CFG: {snapshot['scale']}\n正向: {snapshot['prompt']}\n负面: {snapshot['negative_prompt']}"
+        seed = snapshot.get("seed")
+        text = (
+            f"上次实际请求\n模型: {snapshot['model']}\n尺寸: {snapshot['width']}x{snapshot['height']}"
+            f" | 步数: {snapshot['steps']} | CFG: {snapshot['scale']}"
+            f" | CFG Rescale: {snapshot.get('cfg_rescale', 0)}"
+            f"\n采样器: {snapshot.get('sampler', '')} | 噪声调度: {snapshot.get('noise_schedule', '')}"
+            f"\n种子: {seed if seed is not None else '随机'} | SMEA: {snapshot.get('sm', False)}"
+            f" | 动态 SMEA: {snapshot.get('sm_dyn', False)}"
+            f"\n正向: {snapshot['prompt']}\n负面: {snapshot['negative_prompt']}"
+        )
         for start in range(0, len(text), 1800):
             yield event.plain_result(text[start : start + 1800])
 

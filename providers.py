@@ -381,6 +381,10 @@ class OpenAIImagesProvider:
             "noise_schedule": request.noise_schedule,
             "cfg_rescale": request.cfg_rescale,
         }
+        if request.seed is not None:
+            payload["seed"] = request.seed
+        if request.sm:
+            payload.update(sm=True, sm_dyn=request.sm_dyn)
         payload["stream"] = self.use_stream
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         if request.action == "img2img":
@@ -438,7 +442,9 @@ class OfficialNovelAIProvider:
                 "ucPreset": 3,
                 "qualityToggle": request.quality,
                 "negative_prompt": request.negative_prompt,
-                "seed": secrets.randbelow(2**32),
+                "seed": request.seed if request.seed is not None else secrets.randbelow(2**32),
+                "sm": request.sm,
+                "sm_dyn": request.sm_dyn,
                 "params_version": 4
                 if normalize_model(request.model).startswith("nai-diffusion-5-")
                 and (

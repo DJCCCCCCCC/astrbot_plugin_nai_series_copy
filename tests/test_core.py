@@ -485,7 +485,45 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path, "/v1/images/generations")
         self.assertEqual(payload["model"], "nai-diffusion-5-full")
         self.assertNotIn("seed", payload)
+        self.assertNotIn("sm", payload)
+        self.assertNotIn("sm_dyn", payload)
         self.assertEqual(payload["negative_prompt"], "bad5")
+
+    async def test_sampling_parameters_reach_both_image_apis(self):
+        base_url = f"http://127.0.0.1:{self.port}"
+        expected = {
+            "steps": 17,
+            "scale": 6.5,
+            "cfg_rescale": 0.35,
+            "sampler": "k_euler",
+            "noise_schedule": "native",
+            "seed": 0,
+            "sm": True,
+            "sm_dyn": True,
+        }
+        for provider in (OpenAIImagesProvider, OfficialNovelAIProvider):
+            with self.subTest(provider=provider.__name__):
+                site = provider("test", base_url, "secret")
+                await site.generate(GenerationRequest("nai5", "cat", "", **expected))
+                body = self.requests[-1][1]
+                params = body.get("parameters", body)
+                self.assertEqual({k: params[k] for k in expected}, expected)
+
+                await site.generate(
+                    GenerationRequest(
+                        "nai5",
+                        "cat",
+                        "",
+                        action="img2img",
+                        image=base64.b64encode(PNG).decode(),
+                        **expected,
+                    )
+                )
+                body = self.requests[-1][1]
+                params = body.get("parameters", body)
+                self.assertEqual(params["seed"], 0)
+                self.assertFalse(params.get("sm"))
+                self.assertFalse(params.get("sm_dyn"))
 
     async def test_official_zip_payload(self):
         provider = OfficialNovelAIProvider("official", f"http://127.0.0.1:{self.port}", "secret")
@@ -495,6 +533,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(images[0].data, PNG)
         self.assertEqual(self.requests[0][0], "/ai/generate-image")
         self.assertEqual(self.requests[0][1]["parameters"]["negative_prompt"], "bad")
+        self.assertIn(self.requests[0][1]["parameters"]["seed"], range(2**32))
         self.assertEqual(self.requests[0][1]["model"], "nai-diffusion-4-5-full")
 
     async def test_precise_reference_payloads_and_relay_opt_in(self):

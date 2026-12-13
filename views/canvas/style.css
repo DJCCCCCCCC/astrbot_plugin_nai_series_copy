@@ -126,6 +126,9 @@ select:disabled { opacity: .55; }
 #size { font-size: 13px; padding-inline: 8px; }
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 20px; }
 .check { display: flex; gap: 8px; align-items: center; margin: 20px 0; font-weight: 400; }
+.smea-switches { display: flex; flex-wrap: wrap; gap: 12px 24px; margin-top: 16px; }
+.smea-switches .check, #preset-editor .smea-switches .check { margin: 0; cursor: pointer; }
+.sampling input[type="number"] { font-variant-numeric: tabular-nums; }
 input { accent-color: var(--accent); }
 details { margin-top: 20px; }
 summary { cursor: pointer; font-size: 14px; font-weight: 650; color: var(--accent-text); }
@@ -251,12 +254,13 @@ summary { cursor: pointer; font-size: 14px; font-weight: 650; color: var(--accen
 #preset-editor h3 { margin: 0; font-size: 18px; }
 #preset-editor fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 #preset-editor .fields { margin: 12px 0; }
+#preset-parameters { padding-block: 14px; border-block: 1px solid var(--border); }
 #preset-editor textarea { height: auto; min-height: 5rem; }
 #preset-editor textarea:disabled, #preset-editor select:disabled {
   color: var(--muted);
   background: var(--background);
 }
-#preset-editor textarea + label, #preset-editor details label { margin-top: 12px; }
+#preset-editor textarea + label, #preset-editor details > label { margin-top: 12px; }
 #preset-editor .check { margin-top: 8px; }
 #preset-editor button[type="submit"], #preset-new, #apng-cover-save {
   color: #fff;
@@ -325,5 +329,6 @@ summary { cursor: pointer; font-size: 14px; font-weight: 650; color: var(--accen
 }
 
 @media (max-width: 355px) {
+  .sampling.fields { grid-template-columns: 1fr; }
   .apng-tab-label { display: block; }
 }
