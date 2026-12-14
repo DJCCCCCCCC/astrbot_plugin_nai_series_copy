@@ -62,7 +62,7 @@ from .references import (
 )
 from .storage import APNG_COVER_KEY, VISIBLE_JOBS, Store
 from .tools import make_tools
-from .translator import PromptTranslator, split_avatar_prompt, split_translated_prompt
+from .translator import CharacterCaption, PromptTranslator, has_chinese, split_translated_prompt
 
 NAI_TOOLS = tuple(
     f"{family}_{mode}_image" for family in ("nai4", "nai5") for mode in ("generate", "edit")
@@ -435,6 +435,8 @@ class NaiSeriesPlugin(Star):
             precise_reference_strength=float(flags.get("ref-strength", 1.0)),
             precise_reference_id=flags.get("precise_reference_id", ""),
             character_prompts=flags.get("character_prompts", ()),
+            character_negative_prompts=flags.get("character_negative_prompts", ()),
+            character_positions=flags.get("character_positions", ()),
         )
 
     async def _reference_flags(self, event, model, prompt, flags, describe_reply=False):
@@ -651,6 +653,7 @@ class NaiSeriesPlugin(Star):
                 "original_prompt": prompt,
                 "vision_reference_id": flags.get("vision_reference_id", ""),
                 "avatar_reference_ids": flags.get("avatar_reference_ids", ()),
+                "translate_characters": flags.get("translate_characters", False),
                 "apng_cover_id": cover_id,
                 "onebot_self_id": onebot_self_id,
                 "artist": preset.artist_prompt if preset else "",
@@ -1226,6 +1229,91 @@ class NaiSeriesPlugin(Star):
                 return error_response("图片不可用", status_code=404)
         return json_response(result)
 
+    async def _translate_request(
+        self, job: dict, vision_image: bytes | None, avatars: tuple[bytes, ...]
+    ) -> tuple[GenerationRequest, str]:
+        """Bind translated scene and role fields to the queued request before generation.
+
+        Args:
+            job: The queued task with the user's input and preset snapshot.
+            vision_image: Optional image for scene description.
+            avatars: Ordered QQ avatar images for character extraction.
+
+        Returns:
+            The effective request and the original translation for preview.
+
+        Raises:
+            ValueError: A translation, role assignment or site selection is invalid.
+        """
+        draft = GenerationRequest(**job["request"])
+        prompt = job["original_prompt"]
+        native_available = any(
+            getattr(site, "request_mode", "") == "native"
+            and (not job.get("image_endpoint") or job["image_endpoint"] == site.name)
+            for site in self.router.providers
+        )
+        if draft.has_character_options and not native_available:
+            raise ValueError("角色负面词和自定义坐标需要 NovelAI 原生生图站，未提交生图")
+        if job["raw"]:
+            return draft, prompt
+
+        translation_args = {}
+        if job.get("translator"):
+            translation_args["start_model"] = job["translator"]
+        if avatars:
+            translation_args["avatars"] = avatars
+        elif vision_image is not None:
+            translation_args["image"] = vision_image
+            if draft.precise_reference_id:
+                translation_args["scene_reference"] = True
+        if job.get("translate_characters") and self.translator.enabled:
+            translation_args["characters"] = draft.character_prompts
+        separate = draft.action == "generate" and bool(reference_types(draft.model))
+        if separate and native_available:
+            translation_args["character_options"] = True
+
+        translated = await self.translator.translate(prompt, **translation_args)
+        positive, negative, roles = split_translated_prompt(
+            translated,
+            required_count=len(avatars) or len(translation_args.get("characters", ())),
+            separate_characters=separate,
+        )
+        if translated != prompt and positive == translated:
+            positive = ", ".join(translated.splitlines())
+        if draft.character_prompts and roles:
+            if len(roles) != len(draft.character_prompts):
+                if any(role.negative or role.position for role in roles):
+                    raise ValueError("翻译结果中的角色设置与指定角色数量不匹配，未提交生图")
+                roles = ()
+            else:
+                # Preserve original library and English tags. Manual settings win per field.
+                roles = tuple(
+                    CharacterCaption(
+                        role.prompt
+                        if "characters" in translation_args and has_chinese(original)
+                        else original,
+                        draft.character_negative_prompts[index] or role.negative,
+                        draft.character_positions[index] or role.position,
+                    )
+                    for index, (original, role) in enumerate(
+                        zip(draft.character_prompts, roles, strict=True)
+                    )
+                )
+        request = replace(
+            draft,
+            prompt=", ".join(p for p in (job["artist"].strip(), positive.strip()) if p),
+            negative_prompt=", ".join(p for p in (draft.negative_prompt.strip(), negative) if p)
+            if negative
+            else draft.negative_prompt,
+            character_prompts=tuple(role.prompt for role in roles) or draft.character_prompts,
+            character_negative_prompts=tuple(role.negative for role in roles)
+            or draft.character_negative_prompts,
+            character_positions=tuple(role.position for role in roles) or draft.character_positions,
+        )
+        if request.has_character_options and not native_available:
+            raise ValueError("角色负面词和自定义坐标需要 NovelAI 原生生图站，未提交生图")
+        return request, translated
+
     async def _process_job(self, job, queue):
         try:
             if job["state"] != "generated":
@@ -1267,55 +1355,14 @@ class NaiSeriesPlugin(Star):
                 except (OSError, ValueError):
                     raise GenerationError("头像参考已失效，未提交生图") from None
                 queue.transition(job, "translating")
-                draft = GenerationRequest(**job["request"])
-                prompt = job["original_prompt"]
-                character_prompts = draft.character_prompts
                 try:
-                    if avatars:
-                        translated = await self.translator.translate(prompt, avatars=avatars)
-                    elif vision_image is not None:
-                        vision_args = {"image": vision_image}
-                        if job.get("translator"):
-                            vision_args["start_model"] = job["translator"]
-                        if precise_reference_id:
-                            vision_args["scene_reference"] = True
-                        translated = await self.translator.translate(prompt, **vision_args)
-                    elif job["raw"]:
-                        translated = prompt
-                    elif job.get("translator"):
-                        translated = await self.translator.translate(
-                            prompt, start_model=job["translator"]
-                        )
-                    else:
-                        translated = await self.translator.translate(prompt)
-                    if avatars:
-                        positive, negative, character_prompts = split_avatar_prompt(
-                            translated, len(avatars)
-                        )
-                    elif not job["raw"]:
-                        positive, negative = split_translated_prompt(translated)
-                        if translated != prompt and positive == translated:
-                            positive = ", ".join(translated.splitlines())
+                    request, translated = await self._translate_request(job, vision_image, avatars)
                 except ValueError as exc:
                     # Translator errors contain a local summary, never an upstream body.
                     raise GenerationError(str(exc)) from None
-                request = (
-                    draft
-                    if job["raw"]
-                    else replace(
-                        draft,
-                        prompt=", ".join(p for p in (job["artist"].strip(), positive.strip()) if p),
-                        negative_prompt=(
-                            ", ".join(p for p in (draft.negative_prompt.strip(), negative) if p)
-                            if negative
-                            else draft.negative_prompt
-                        ),
-                        character_prompts=character_prompts,
-                    )
-                )
                 if (
                     not job["silent"]
-                    and translated != prompt
+                    and translated != job["original_prompt"]
                     and self.config.get("show_translated_prompt", False)
                 ):
                     components = [Plain(f"翻译: {translated}")]
@@ -1601,6 +1648,10 @@ class NaiSeriesPlugin(Star):
                 raise ValueError(f"请使用 /{model_family(model)} 调用另一模型族")
             if "角色" in flags:
                 flags["character_prompts"] = (character_prompt(self, event, flags.pop("角色")),)
+            elif roles := flags.get("character_prompts"):
+                flags["translate_characters"] = any(has_chinese(role) for role in roles)
+                if not prompt:
+                    prompt = "solo" if len(roles) == 1 else f"{len(roles)} subjects"
             flags = await self._reference_flags(event, model, prompt, flags, describe_reply=True)
             if not any(
                 flags.get(key)
@@ -2003,6 +2054,15 @@ class NaiSeriesPlugin(Star):
             f" | 动态 SMEA: {snapshot.get('sm_dyn', False)}"
             f"\n正向: {snapshot['prompt']}\n负面: {snapshot['negative_prompt']}"
         )
+        negatives = snapshot.get("character_negative_prompts", ())
+        positions = snapshot.get("character_positions", ())
+        for index, role in enumerate(snapshot.get("character_prompts", ())):
+            text += f"\n角色{index + 1}: {role}"
+            if negatives and negatives[index]:
+                text += f"\n角色{index + 1}负面: {negatives[index]}"
+            if any(positions):
+                x, y = positions[index] or (0.5, 0.5)
+                text += f"\n角色{index + 1}坐标: {x:g}, {y:g}"
         for start in range(0, len(text), 1800):
             yield event.plain_result(text[start : start + 1800])
 
@@ -2064,7 +2124,9 @@ class NaiSeriesPlugin(Star):
             "--ref 自动选择开启「支持精准参考」的原生生图站。\n"
             "附图或引用图片后发送 /nai5 描述 --ref 角色＋风格\n"
             "多图参考可发 /nai5 描述 --参考 1 --ref 角色 2，也可指定 --ref 服装 3。图片按附图在前、引用图在后的顺序编号。\n"
-            "--角色 ID 使用插件配置中的角色文本描述，例如 /nai5 小猫 --角色 cat-01。\n"
+            "--角色 后面 10 个字符以内查角色库，超过 10 个字符直接用作临时提示词。长 ID 请用 --角色ID。\n"
+            "临时角色可直接编号，例如 /nai5 花园喝茶 --角色1 蓝发女仆 --角色2 金发魔法师。最多 4 个，短描述也适用。\n"
+            "角色负面词和坐标仅原生站支持。例如 --角色1 金发女生 --负面1 glasses --坐标1 0.25,0.5。坐标范围 0–1。\n"
             "参考类型有角色、风格、角色＋风格。NAI 5 还支持服装。\n"
             "QQ 可在描述里 @ 用户，把头像分别用作角色外观参考。需要支持图片的翻译模型。\n"
             "/nai4、/nai5、/nai生图: 附图自动图生图; 引用图片先生成提示词再文生图\n"

@@ -361,6 +361,8 @@ class OpenAIImagesProvider:
         base = f"{self.base_url.removesuffix('/v1')}/v1"
         if request.precise_reference_type:
             raise GenerationError("该图片线路未启用精准参考")
+        if request.has_character_options:
+            raise GenerationError("角色负面词和自定义坐标需要 NovelAI 原生生图站")
         url = f"{base}/images/generations"
         prompt = request.prompt
         if request.character_prompts:
@@ -427,6 +429,21 @@ class OfficialNovelAIProvider:
 
     async def generate(self, request: GenerationRequest) -> list[GeneratedImage]:
         url = f"{self.base_url}/ai/generate-image"
+        captions = []
+        negative_captions = []
+        for prompt, negative, position in zip(
+            request.character_prompts,
+            request.character_negative_prompts,
+            request.character_positions,
+            strict=True,
+        ):
+            x, y = position or (0.5, 0.5)
+            # V4.5 uses a 5x5 grid. V5 accepts the original normalized positions.
+            if position and model_family(request.model) == "nai4":
+                x, y = ((2 * min(int(axis * 5), 4) + 1) / 10 for axis in position)
+            centers = [{"x": x, "y": y}]
+            captions.append({"char_caption": prompt, "centers": centers})
+            negative_captions.append({"char_caption": negative, "centers": centers})
         payload = {
             "input": request.prompt,
             "model": request.model,
@@ -457,21 +474,15 @@ class OfficialNovelAIProvider:
                 "v4_prompt": {
                     "caption": {
                         "base_caption": request.prompt,
-                        "char_captions": [
-                            {"char_caption": caption, "centers": [{"x": 0.5, "y": 0.5}]}
-                            for caption in request.character_prompts
-                        ],
+                        "char_captions": captions,
                     },
-                    "use_coords": False,
+                    "use_coords": any(request.character_positions),
                     "use_order": True,
                 },
                 "v4_negative_prompt": {
                     "caption": {
                         "base_caption": request.negative_prompt,
-                        "char_captions": [
-                            {"char_caption": "", "centers": [{"x": 0.5, "y": 0.5}]}
-                            for _ in request.character_prompts
-                        ],
+                        "char_captions": negative_captions,
                     },
                     "legacy_uc": False,
                 },
@@ -699,6 +710,10 @@ class ProviderRouter:
         else:
             start = 0 if precise else self.next_index % len(providers)
         candidates = [providers[start]] if site_id else providers[start:] + providers[:start]
+        if request.has_character_options:
+            candidates = [provider for provider in candidates if provider.request_mode == "native"]
+            if not candidates:
+                raise GenerationError("角色负面词和自定义坐标需要 NovelAI 原生生图站，未提交生图")
         if precise:
             candidates = [
                 provider for provider in candidates if provider.supports_precise_reference

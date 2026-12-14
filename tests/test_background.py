@@ -1430,7 +1430,8 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.execute(event, "nai5", "两只猫在花园")
         generated = self.plugin.router.generate.await_args.args[0]
-        self.assertEqual(generated.prompt, "style5, cat, garden, blue eyes, green scarf")
+        self.assertEqual(generated.prompt, "style5, cat, garden")
+        self.assertEqual(generated.character_prompts, ("blue eyes", "green scarf"))
         self.assertEqual(generated.negative_prompt, "bad5, blurry, watermark")
         [item async for item in self.plugin.cmd_reroll(event)]
         await self.finish()

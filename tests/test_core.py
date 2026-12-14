@@ -41,6 +41,18 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.character_prompts, ("girl", "boy"))
         restored = GenerationRequest(**json.loads(json.dumps(asdict(request))))
         self.assertEqual(restored.character_prompts, ("girl", "boy"))
+        self.assertFalse(restored.has_character_options)
+        for params in (
+            {"character_positions": [(1, 0)]},
+            {"character_positions": [None, (False, 0)]},
+            {"character_positions": [(0, float("nan")), None]},
+            {"character_positions": [(0, 2), None]},
+            {"character_negative_prompts": ["wrong count"]},
+            {"character_negative_prompts": [False, ""]},
+            {"character_negative_prompts": ["x" * 2001, ""]},
+        ):
+            with self.subTest(field=next(iter(params))), self.assertRaises(ValueError):
+                GenerationRequest("nai5", "scene", "", character_prompts=("girl", "boy"), **params)
         for invalid in ("girl", [""], ["   "], [5], ["a"] * 5, ["a" * 2001]):
             with self.subTest(invalid_type=type(invalid).__name__):
                 with self.assertRaises(ValueError):

@@ -179,6 +179,38 @@ class Preset:
         return model_family(self.model)
 
 
+def character_position(value: str | tuple | list) -> tuple[float, float]:
+    """Validate a normalized character center from chat, translation or a saved job.
+
+    Args:
+        value: An x,y string or a pair of JSON numbers.
+
+    Returns:
+        The coordinate pair in the original model-independent canvas.
+
+    Raises:
+        ValueError: Either coordinate is missing, nonnumeric or outside the unit square.
+    """
+    message = "角色坐标应为两个 0–1 的数字，例如 0.25,0.5"
+    if isinstance(value, str):
+        value = value.strip()
+        if (value[:1], value[-1:]) in (("(", ")"), ("[", "]"), ("（", "）")):
+            value = value[1:-1]
+        parts = re.split("[,，]", value)
+        if len(parts) != 2 or not all(
+            re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)", part.strip()) for part in parts
+        ):
+            raise ValueError(message)
+        value = tuple(float(part) for part in parts)
+    if (
+        not isinstance(value, (tuple, list))
+        or len(value) != 2
+        or any(type(n) not in (float, int) or not 0 <= n <= 1 for n in value)
+    ):
+        raise ValueError(message)
+    return float(value[0]), float(value[1])
+
+
 @dataclass(frozen=True)
 class GenerationRequest:
     model: str
@@ -206,6 +238,8 @@ class GenerationRequest:
     seed: int | None = None
     sm: bool = False
     sm_dyn: bool = False
+    character_negative_prompts: tuple[str, ...] = ()
+    character_positions: tuple[tuple[float, float] | None, ...] = ()
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,120}", self.model):
@@ -247,6 +281,29 @@ class GenerationRequest:
             self.action != "generate" or not reference_types(self.model)
         ):
             raise ValueError("角色提示词仅支持 NAI 4.5 或 NAI 5 文生图")
+        count = len(self.character_prompts)
+        for values in (self.character_negative_prompts, self.character_positions):
+            if not isinstance(values, (list, tuple)) or len(values) not in (0, count):
+                raise ValueError("角色负面词和坐标必须与角色编号对应")
+        if any(
+            not isinstance(text, str) or len(text) > 2000
+            for text in self.character_negative_prompts
+        ):
+            raise ValueError("每个角色的负面词最多 2000 字符")
+        object.__setattr__(
+            self,
+            "character_negative_prompts",
+            tuple(text.strip() for text in self.character_negative_prompts) or ("",) * count,
+        )
+        object.__setattr__(
+            self,
+            "character_positions",
+            tuple(
+                character_position(pos) if pos is not None else None
+                for pos in self.character_positions
+            )
+            or (None,) * count,
+        )
         if self.request_mode not in ("", "openai", "native"):
             raise ValueError("生图接口协议无效")
         if self.reference_id and not re.fullmatch(r"[a-f0-9]{64}", self.reference_id):
@@ -300,6 +357,15 @@ class GenerationRequest:
             for v in (self.strength, self.noise)
         ):
             raise ValueError("strength/noise 必须在 0-1 之间")
+
+    @property
+    def has_character_options(self) -> bool:
+        """Check whether this request needs native per-character controls.
+
+        Returns:
+            True if any role has a negative prompt or a specified center.
+        """
+        return any(self.character_negative_prompts) or any(self.character_positions)
 
     @property
     def size(self) -> str:

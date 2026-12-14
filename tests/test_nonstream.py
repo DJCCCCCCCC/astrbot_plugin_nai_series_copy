@@ -438,6 +438,64 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             await translator.translate("cat", image=b"bad")
 
     @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
+    async def test_inline_role_translation_with_english_scene_and_optional_image(self):
+        from astrbot_plugin_nai_series.translator import (
+            CharacterCaption,
+            PromptTranslator,
+            split_translated_prompt,
+        )
+
+        translator = PromptTranslator(
+            {
+                "translator_base_url": self.base_url,
+                "translator_api_key": "test",
+                "translator_model_prompt": "custom rules",
+            }
+        )
+        self.set_json(chat("POSITIVE: garden\nCHAR1: blue hair, white hat\nUNDESIRED: text"))
+        for image in (None, PNG):
+            reply = await translator.translate(
+                "garden", image=image, characters=("蓝色长发戴着白色帽子的女仆",)
+            )
+            system, user = self.requests[-1][1]["messages"]
+            self.assertIn("custom rules", system["content"])
+            self.assertIn("exactly 1", system["content"])
+            content = user["content"]
+            if image:
+                self.assertEqual(content[1]["image_url"]["url"], URI)
+                content = content[0]["text"]
+            self.assertEqual(content, "Scene: garden\nCHAR1: 蓝色长发戴着白色帽子的女仆")
+            self.assertEqual(
+                split_translated_prompt(reply, required_count=1),
+                ("garden", "text", (CharacterCaption("blue hair, white hat"),)),
+            )
+            self.assertEqual(
+                split_translated_prompt(reply, separate_characters=False),
+                ("garden, blue hair, white hat", "text", ()),
+            )
+        self.assertEqual(len(self.requests), 2)
+
+    @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
+    def test_character_fields_are_isolated_in_structured_and_flat_prompts(self):
+        from astrbot_plugin_nai_series.translator import CharacterCaption, split_translated_prompt
+
+        text = (
+            "User: cafe\n**POSITIVE:** cafe\n**CHAR1_POS:** (0, 1)\n"
+            "char1_neg： glasses\n**CHAR1:** blonde hair\nUNDESIRED: text"
+        )
+        for separator in ("\n", "\r\n", "\\\n", r"\n"):
+            with self.subTest(separator=separator):
+                reply = text.replace("\n", separator)
+                self.assertEqual(
+                    split_translated_prompt(reply),
+                    ("cafe", "text", (CharacterCaption("blonde hair", "glasses", (0, 1)),)),
+                )
+                self.assertEqual(
+                    split_translated_prompt(reply, separate_characters=False),
+                    ("cafe, blonde hair", "text", ()),
+                )
+
+    @unittest.skipUnless(HAS_ASTRBOT, "Requires AstrBot")
     async def test_avatar_translation_sends_each_labeled_image_separately(self):
         from astrbot_plugin_nai_series.translator import PromptTranslator
 

@@ -2,6 +2,8 @@
 
 import re
 
+from .models import character_position
+
 SIZE_PRESETS = {
     "竖图": (832, 1216),
     "横图": (1216, 832),
@@ -16,10 +18,22 @@ SIZE_PRESETS = {
 
 
 def generation_args(text):
+    """Separate the scene from options and resolve the character argument syntax.
+
+    Args:
+        text: Command arguments after the generation command.
+
+    Returns:
+        The scene and flags, with either a library ID or ordered inline prompts.
+
+    Raises:
+        ValueError: An option is invalid, ambiguous or missing its value.
+    """
     flags = {}
     pattern = (
         r"(?:^|\s)--(raw|图改|img2img|preset|model|size|steps|scale|count|"
-        r"strength|noise|image|route|ref|ref-strength|参考|角色|服装|生站|伪装|还原|反推)(?=\s|$)"
+        r"strength|noise|image|route|ref|ref-strength|参考|角色(?:ID|\d+)?|"
+        r"负面\d+|坐标\d+|服装|生站|伪装|还原|反推)(?=\s|$)"
     )
     matches = list(re.finditer(pattern, text))
     if not matches:
@@ -40,9 +54,38 @@ def generation_args(text):
                 raise ValueError(f"--{name} 不接受参数, 请把描述放在选项前")
             flags[key] = True
         else:
+            is_role = key.startswith("角色")
+            if is_role and (value[:1], value[-1:]) in (('"', '"'), ("“", "”")):
+                value = value[1:-1].strip()
             if not value:
                 raise ValueError(f"--{key} 缺少值")
-            flags[key] = value.strip('"')
+            flags[key] = value if is_role else value.strip('"')
+    role_keys = [key for key in flags if key.startswith("角色")]
+    if "角色" in flags or "角色ID" in flags:
+        if len(role_keys) != 1:
+            raise ValueError("请单独使用 --角色 或 --角色ID，多人请从 --角色1 开始编号")
+        if "角色ID" in flags:
+            flags["角色"] = flags.pop("角色ID")
+        elif len(flags["角色"]) > 10:
+            flags["character_prompts"] = (flags.pop("角色"),)
+    elif role_keys:
+        expected = [f"角色{i}" for i in range(1, len(role_keys) + 1)]
+        if len(role_keys) > 4 or sorted(role_keys) != expected:
+            raise ValueError("临时角色请从 --角色1 开始连续编号，最多 4 个")
+        flags["character_prompts"] = tuple(flags.pop(key) for key in expected)
+    count = 1 if "角色" in flags else len(flags.get("character_prompts", ()))
+    for key in list(flags):
+        if key.startswith(("负面", "坐标")):
+            if key[2:] not in ("1", "2", "3", "4") or int(key[2:]) > count:
+                raise ValueError(f"--{key} 缺少对应角色，请先用 --角色 或 --角色1 等指定角色")
+            index = int(key[2:]) - 1
+            value = flags.pop(key)
+            if key.startswith("负面"):
+                flags.setdefault("character_negative_prompts", [""] * count)[index] = value
+            else:
+                flags.setdefault("character_positions", [None] * count)[index] = character_position(
+                    value
+                )
     if "ref" in flags:
         parts = re.sub(r"\s*([+＋])\s*", r"\1", flags["ref"]).split()
         if not parts or len(parts) > 2:

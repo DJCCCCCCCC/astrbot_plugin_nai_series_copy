@@ -69,7 +69,7 @@
         "name": "角色文本参考",
         "display_item": "id",
         "items": {
-          "id": {"description": "角色 ID", "type": "string", "default": "", "hint": "用于聊天指令，需唯一，匹配时不区分大小写。"},
+          "id": {"description": "角色 ID", "type": "string", "default": "", "hint": "ID 需唯一，不区分大小写。--角色 后超过 10 个字符时按临时提示词处理，长 ID 请用 --角色ID。"},
           "prompt": {"description": "角色描述", "type": "text", "default": "", "hint": "填写角色外貌、服装等提示词，最多 2000 字符。"}
         }
       }

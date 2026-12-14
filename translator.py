@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
+from typing import NamedTuple
 
 import aiohttp
 from astrbot.api import logger
 
+from .models import character_position
 from .providers import GenerationError, chat_content_parts, openai_response_objects, read_limited
 
 DEFAULT_TRANSLATOR_PROMPT = r"""You are NAI-Prompt-Compiler, a professional NovelAI Diffusion (V4 / V4.5 Full) prompt compiler.
@@ -187,33 +189,47 @@ def has_chinese(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text))
 
 
-def _translated_sections(text: str) -> tuple[list[str], list[str], list[tuple[int, str]]]:
+class CharacterCaption(NamedTuple):
+    """Keep the three fields of a numbered translation block together."""
+
+    prompt: str
+    negative: str = ""
+    position: tuple[float, float] | None = None
+
+
+def split_translated_prompt(
+    text: str, *, required_count: int = 0, separate_characters: bool = True
+) -> tuple[str, str, tuple[CharacterCaption, ...]]:
     """Parse the scene, negative tags, and numbered character sections.
 
     Args:
         text: The translated tags, optionally with labeled sections.
+        required_count: Number of explicit roles or avatars the translator must return.
+        separate_characters: Whether the request supports independent role prompts.
 
     Returns:
-        Scene tags, negative tags, and numbered character prompts.
+        Scene tags, global negative tags and ordered character captions.
 
     Raises:
-        ValueError: A labeled translation contains no positive tags.
+        ValueError: The scene is missing or the character slots are invalid.
     """
     sections = re.split(
         r"(?<![^\s,\\])(?:\*\*)?"
-        r"(POSITIVE|UNDESIRED|NEGATIVE(?:[_ ]PROMPT)?|CHAR[ \t]*\d+"
+        r"(POSITIVE|UNDESIRED|NEGATIVE(?:[_ ]PROMPT)?|CHAR[ \t]*\d+(?:_(?:UC|NEG|POS))?"
         r"|OPTIONAL CHARACTER PROMPTS(?:[ \t]+\([^()\r\n]*\))?)"
         r"(?:\*\*)?[ \t]*[:：](?:\*\*)?",
         text.strip().replace(r"\r\n", "\n").replace(r"\n", "\n"),
         flags=re.IGNORECASE,
     )
     if len(sections) == 1:
-        return [text], [], []
+        if required_count:
+            raise ValueError("翻译结果未能分别描述每个角色，未提交生图")
+        return text, "", ()
 
     labels = [label.upper() for label in sections[1::2]]
     positive = []
     negative = []
-    characters = []
+    slots: dict[int, dict[str, str]] = {}
     # A custom translator may label only the negative section.
     if "POSITIVE" not in labels and (preamble := sections[0].strip(" ,\r\n\t\\")):
         positive.append(preamble)
@@ -221,51 +237,43 @@ def _translated_sections(text: str) -> tuple[list[str], list[str], list[tuple[in
         tags = ", ".join(
             fragment for line in block.splitlines() if (fragment := line.strip(" ,\t\\"))
         )
+        if label.startswith("CHAR"):
+            number, _, field = label[4:].partition("_")
+            number = number.strip().lstrip("0")
+            if number not in ("1", "2", "3", "4"):
+                raise ValueError("翻译结果的角色编号应为 1–4，未提交生图")
+            fields = slots.setdefault(int(number), {})
+            if field == "NEG":
+                field = "UC"
+            if field in fields:
+                raise ValueError(f"翻译结果的角色字段 {label} 重复，未提交生图")
+            fields[field] = block.strip(" \t\r\n\\") if field == "POS" else tags
+            continue
         if not tags:
             continue
         if label == "POSITIVE":
             positive.append(tags)
         elif label == "UNDESIRED" or label.startswith("NEGATIVE"):
             negative.append(tags)
-        elif label.startswith("CHAR"):
-            slot = label[4:].strip().lstrip("0")
-            characters.append((int(slot) if len(slot) == 1 else 0, tags))
     if not positive:
         raise ValueError("翻译结果缺少正向提示词, 未发起付费生图")
-    return positive, negative, characters
-
-
-def split_translated_prompt(text: str) -> tuple[str, str]:
-    """Return positive and negative tags for the existing single-prompt workflow.
-
-    Args:
-        text: The translated NAI prompt.
-
-    Returns:
-        The positive and negative tag strings.
-    """
-    positive, negative, characters = _translated_sections(text)
-    return ", ".join(positive + [tags for _, tags in characters]), ", ".join(negative)
-
-
-def split_avatar_prompt(text: str, count: int) -> tuple[str, str, tuple[str, ...]]:
-    """Return one appearance prompt per avatar in mention order.
-
-    Args:
-        text: The translated NAI prompt with numbered character sections.
-        count: Number of avatars sent to the translator.
-
-    Returns:
-        The scene, negative tags, and ordered character prompts.
-
-    Raises:
-        ValueError: The translator did not describe each avatar separately.
-    """
-    positive, negative, characters = _translated_sections(text)
-    ordered = sorted(characters)
-    if [slot for slot, _ in ordered] != list(range(1, count + 1)):
-        raise ValueError("翻译结果未能分别描述每个头像角色，未提交生图")
-    return ", ".join(positive), ", ".join(negative), tuple(tags for _, tags in ordered)
+    count = required_count or len(slots)
+    if sorted(slots) != list(range(1, count + 1)) or any(
+        not fields.get("") for fields in slots.values()
+    ):
+        raise ValueError("翻译结果未能按编号分别描述每个角色（最多 4 个），未提交生图")
+    characters = []
+    for index in range(1, count + 1):
+        fields = slots[index]
+        try:
+            position = character_position(fields["POS"]) if fields.get("POS") else None
+        except ValueError as exc:
+            raise ValueError(f"CHAR{index}_POS 无效，{exc}，未提交生图") from exc
+        characters.append(CharacterCaption(fields[""], fields.get("UC", ""), position))
+    if not separate_characters:
+        positive.extend(role.prompt for role in characters)
+        characters = []
+    return ", ".join(positive), ", ".join(negative), tuple(characters)
 
 
 class PromptTranslator:
@@ -359,17 +367,23 @@ class PromptTranslator:
         *,
         image: bytes | None = None,
         avatars: tuple[bytes, ...] = (),
+        characters: tuple[str, ...] = (),
         scene_reference: bool = False,
+        character_options: bool = False,
     ) -> str:
         if scene_reference and (image is None or avatars):
             raise ValueError("场景参考需要单张场景图且不能同时使用头像; 未发起付费生图")
         visual = image is not None or bool(avatars)
         if visual and not self.enabled:
             raise ValueError("图片描述需要启用支持视觉的翻译模型; 未发起付费生图")
-        if not visual and (not self.enabled or not has_chinese(text)):
+        if not visual and (not self.enabled or not (has_chinese(text) or characters)):
             return text
         if not any(url and key for _, url, key, _ in self.connections):
             raise ValueError("翻译接口未配置; 未发起付费生图")
+        if characters:
+            text = "\n".join(
+                [f"Scene: {text}"] + [f"CHAR{i}: {role}" for i, role in enumerate(characters, 1)]
+            )
         user_content = text
         system_suffix = ""
         if avatars:
@@ -436,6 +450,28 @@ class PromptTranslator:
                     },
                 },
             ]
+        if characters:
+            system_suffix += (
+                "\n\nEXPLICIT CHARACTERS: The scene and numbered roles are separate inputs. "
+                "In POSITIVE include only the scene, composition and subject count. "
+                "In UNDESIRED include common negative tags. "
+                f"Return exactly {len(characters)} nonempty numbered character blocks "
+                "starting at CHAR1: even for a single character. Translate each role into "
+                "NovelAI tags in its own block. Preserve indices, English tags and weights. "
+                "Do not copy role descriptions into POSITIVE or invent additional characters."
+            )
+        if character_options:
+            system_suffix += (
+                "\n\nCHARACTER OPTIONS: For two to four distinct main characters, return one "
+                "nonempty CHAR1:, CHAR2:, etc. block per character. Keep shared scene tags "
+                "in POSITIVE and common negative tags in UNDESIRED. After each CHARn block "
+                "you may add CHARn_UC: for tags to avoid only on that character, e.g. traits "
+                "that belong to the others. For specified placement use CHARn_POS: x, y with "
+                "normalized coordinates from 0 to 1, left to right and top to bottom. "
+                "When positioning, provide centers for all characters. Omit unnecessary "
+                "fields. Replace n with the matching number. Example for the left role:\n"
+                "CHAR1: girl, blonde hair\nCHAR1_UC: green hair, glasses\nCHAR1_POS: 0.25, 0.5"
+            )
         payload = {
             "model": self.model,
             "messages": [

@@ -229,4 +229,6 @@ def character_prompt(plugin, event, role_id: str) -> str:
         ).fetchone()
         if role:
             return role[0]
-    raise ValueError(f"角色文本参考库中没有此 ID：{role_id}。图片精准参考请用 --ref 角色 [序号]")
+    raise ValueError(
+        f"角色文本参考库中没有此 ID：{role_id}。临时短描述请用 --角色1 描述，图片精准参考请用 --ref 角色 [序号]"
+    )
