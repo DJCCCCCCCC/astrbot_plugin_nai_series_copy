@@ -14,7 +14,7 @@ from pathlib import Path
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import At, File, Image, Plain, Reply
+from astrbot.api.message_components import At, File, Image, Node, Plain, Reply
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.web import error_response, file_response, json_response
 from astrbot.api.web import request as web_request
@@ -632,6 +632,7 @@ class NaiSeriesPlugin(Star):
             self_id_getter = getattr(event, "get_self_id", None)
             if event.get_platform_name() == "aiocqhttp" and callable(self_id_getter):
                 onebot_self_id = str(self_id_getter() or "")
+        forward_sender = "" if cover_id else self._qq_forward_sender(event)
         name_getter = getattr(event, "get_sender_name", None)
         if callable(name_getter):
             nickname = str(name_getter() or "").strip()
@@ -658,6 +659,7 @@ class NaiSeriesPlugin(Star):
                 "translate_characters": flags.get("translate_characters", False),
                 "apng_cover_id": cover_id,
                 "onebot_self_id": onebot_self_id,
+                "qq_forward_self_id": forward_sender,
                 "artist": preset.artist_prompt if preset else "",
                 "raw": bool(
                     snapshot
@@ -767,7 +769,8 @@ class NaiSeriesPlugin(Star):
             req = event.request_llm(
                 prompt=(
                     "后台生图已结束. 根据以下真实任务记录, 用原有人格自然地对原用户说一句话. "
-                    "图已经单独发送; 不再调用生图工具, 不要输出任务编号或机械的状态播报, "
+                    "仅状态为已发送的图片确认送达。发送结果未确认时可提醒用户通过 /nai任务 和 /nai取图 取回图片。"
+                    "不再调用生图工具, 不要输出任务编号或机械的状态播报, "
                     "不要臆测提示词以外的画面细节.\n" + facts
                 ),
                 conversation=conversation,
@@ -785,6 +788,75 @@ class NaiSeriesPlugin(Star):
         )
         if matched is False:
             raise RuntimeError("platform_unavailable")
+
+    def _qq_forward_sender(self, event: AstrMessageEvent) -> str:
+        """Resolve the bot account for a new image delivery.
+
+        Args:
+            event: The event requesting the image.
+
+        Returns:
+            The QQ bot ID or an empty string for ordinary image delivery.
+
+        Raises:
+            ValueError: Forwarding is enabled but the bot account is missing.
+        """
+        if (
+            self.config.get("qq_forward_enabled") is not True
+            or event.get_platform_name() != "aiocqhttp"
+        ):
+            return ""
+        self_id = str(event.get_self_id() or "")
+        if not re.fullmatch(r"[1-9][0-9]*", self_id):
+            raise ValueError("无法识别 QQ 机器人账号，不能发送聊天记录")
+        return self_id
+
+    async def _send_qq_forward(
+        self, umo: str, self_id: str, image: bytes, notice: str = ""
+    ) -> None:
+        """Send an image inside one forwarded message using the originating bot.
+
+        Args:
+            umo: Original AstrBot conversation identifier.
+            self_id: QQ account that received the request.
+            image: Original image bytes.
+            notice: Optional reference status shown inside the same node.
+
+        Raises:
+            GenerationError: The conversation is invalid or delivery was not confirmed.
+        """
+        session = MessageSession.from_str(umo)
+        platform = self.context.get_platform_inst(session.platform_id)
+        if platform is None or platform.meta().name != "aiocqhttp":
+            raise GenerationError("QQ 连接不可用，无法发送聊天记录")
+        if session.message_type == MessageType.GROUP_MESSAGE:
+            action, target = "send_group_forward_msg", "group_id"
+            recipient = session.session_id.rsplit("_", 1)[-1]
+        elif session.message_type == MessageType.FRIEND_MESSAGE:
+            action, target = "send_private_forward_msg", "user_id"
+            recipient = session.session_id
+        else:
+            raise GenerationError("聊天记录仅支持 QQ 群聊和私聊")
+        if not recipient.isdecimal():
+            raise GenerationError("QQ 会话编号无效，无法发送聊天记录")
+
+        content = [await asyncio.to_thread(Image.fromBytes, image)]
+        if notice:
+            content.append(Plain(notice))
+        node = Node(uin=self_id, name="NAI 生图", content=content)
+        # Node.uin only controls the displayed author. Route the action explicitly
+        # when several QQ accounts share one reverse WebSocket adapter.
+        try:
+            params = {
+                target: int(recipient),
+                "self_id": int(self_id),
+                "messages": [await node.to_dict()],
+            }
+            await asyncio.wait_for(platform.get_client().call_action(action, **params), timeout=120)
+        except Exception as exc:
+            code = getattr(exc, "retcode", None)
+            detail = f"（OneBot {code}）" if type(code) is int else ""
+            raise GenerationError(f"QQ 聊天记录发送未确认{detail}，未自动改发原图") from exc
 
     async def _write_apng(self, image: bytes, cover_id: str, path: Path):
         """Package an image using the stored cover and atomically save the file.
@@ -1468,18 +1540,25 @@ class NaiSeriesPlugin(Star):
                     "unknown": "无法从结果元数据验证精准参考是否生效。图片已生成，未自动重试。",
                 }.get(status, "无法从结果元数据验证精准参考是否生效。图片已生成，未自动重试。")
             queue.transition(job, "sending")
-            if apng_path is None:
-                components = [Image.fromBytes(image)]
-                if message:
-                    components.append(Plain(message))
-                await self._send(job["umo"], components)
-            else:
+            if apng_path is not None:
                 await self._send_apng_file(
                     job["umo"],
                     apng_path,
                     f"nai-{job['id']}-apng.png",
                     job.get("onebot_self_id", ""),
                 )
+            elif forward_sender := job.get("qq_forward_self_id"):
+                try:
+                    await self._send_qq_forward(job["umo"], forward_sender, image, message)
+                except GenerationError as exc:
+                    raise GenerationError(
+                        f"{exc.message}，可用 /nai取图 {job['id']} 重新发送"
+                    ) from exc
+            else:
+                components = [Image.fromBytes(image)]
+                if message:
+                    components.append(Plain(message))
+                await self._send(job["umo"], components)
             queue.transition(job, "delivered")
             if apng_path is not None and message:
                 try:
@@ -1587,7 +1666,10 @@ class NaiSeriesPlugin(Star):
                         image = await asyncio.to_thread(restore_apng, attachment)
                 except TimeoutError:
                     raise ValueError("读取 APNG 文件超时，请重新附上原文件") from None
-                yield event.chain_result([Image.fromBytes(image)])
+                if forward_sender := self._qq_forward_sender(event):
+                    await self._send_qq_forward(event.unified_msg_origin, forward_sender, image)
+                else:
+                    yield event.chain_result([Image.fromBytes(image)])
                 return
             inspect = flags.get("反推")
             disguise = (
@@ -2125,7 +2207,14 @@ class NaiSeriesPlugin(Star):
                 )
             return
         data = await asyncio.to_thread(self.store.image_path(job["id"]).read_bytes)
-        yield event.chain_result([Image.fromBytes(data)])
+        try:
+            if forward_sender := self._qq_forward_sender(event):
+                event.should_call_llm(True)
+                await self._send_qq_forward(event.unified_msg_origin, forward_sender, data)
+            else:
+                yield event.chain_result([Image.fromBytes(data)])
+        except (ValueError, GenerationError) as exc:
+            yield event.plain_result(str(exc))
 
     @filter.command("nai帮助")
     async def cmd_help(self, event: AstrMessageEvent):
@@ -2145,6 +2234,7 @@ class NaiSeriesPlugin(Star):
             "附图或引用图片后，可以只发 /nai5 --图改，省略画面描述。\n"
             "图生图默认按底图匹配最近的合法尺寸，可用 --size 指定，底图按比例居中裁剪。\n"
             "步数支持 1-28; /nai重绘 沿用上次参考图重新生成\n"
+            "插件配置可开启「QQ 生图结果用聊天记录发送」。补发已生成的图片请用 /nai取图 任务编号。\n"
             "工作区的「APNG 伪装」可设置封面。工作区和插件配置均可开启默认伪装，也可用 --伪装 单次启用。\n"
             "附上或引用已有图片后，发送 /nai5 --伪装 直接封装成 APNG。\n"
             "附上或引用 APNG 文件后，发送 --还原 即可提取普通 PNG。\n"
