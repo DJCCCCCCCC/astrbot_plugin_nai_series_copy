@@ -11,6 +11,9 @@ from typing import Any
 GENERATION_SIZE_STEP = 64
 GENERATION_MAX_SIDE = 2048
 GENERATION_MAX_PIXELS = 2097152
+# Independent character prompts per image, separate from the batch size.
+CHARACTER_LIMITS = {"nai4": 6, "nai5": 22}
+MAX_CHARACTERS = max(CHARACTER_LIMITS.values())
 GENERATION_DEFAULTS = {
     "steps": 28,
     "scale": 5.0,
@@ -269,19 +272,21 @@ class GenerationRequest:
             raise ValueError("不支持的生成模式")
         if not isinstance(self.character_prompts, (list, tuple)):
             raise ValueError("角色提示词必须是列表")
-        if len(self.character_prompts) > 4 or any(
+        count = len(self.character_prompts)
+        if count:
+            if self.action != "generate" or not reference_types(self.model):
+                raise ValueError("角色提示词仅支持 NAI 4.5 或 NAI 5 文生图")
+            limit = CHARACTER_LIMITS[model_family(self.model)]
+            if count > limit:
+                raise ValueError(f"当前模型最多支持 {limit} 个独立角色，已指定 {count} 个")
+        if any(
             not isinstance(item, str) or not item.strip() or len(item) > 2000
             for item in self.character_prompts
         ):
-            raise ValueError("角色提示词最多 4 条，每条应为 1–2000 字符")
+            raise ValueError("每个角色的提示词应为 1–2000 字符")
         object.__setattr__(
             self, "character_prompts", tuple(item.strip() for item in self.character_prompts)
         )
-        if self.character_prompts and (
-            self.action != "generate" or not reference_types(self.model)
-        ):
-            raise ValueError("角色提示词仅支持 NAI 4.5 或 NAI 5 文生图")
-        count = len(self.character_prompts)
         for values in (self.character_negative_prompts, self.character_positions):
             if not isinstance(values, (list, tuple)) or len(values) not in (0, count):
                 raise ValueError("角色负面词和坐标必须与角色编号对应")

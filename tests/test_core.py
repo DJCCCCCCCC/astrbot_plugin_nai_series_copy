@@ -53,10 +53,19 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(field=next(iter(params))), self.assertRaises(ValueError):
                 GenerationRequest("nai5", "scene", "", character_prompts=("girl", "boy"), **params)
-        for invalid in ("girl", [""], ["   "], [5], ["a"] * 5, ["a" * 2001]):
+        for invalid in ("girl", [""], ["   "], [5], ["a"] * 23, ["a" * 2001]):
             with self.subTest(invalid_type=type(invalid).__name__):
                 with self.assertRaises(ValueError):
                     GenerationRequest("nai5", "scene", "", character_prompts=invalid)
+        for model, limit in (
+            ("nai4-curated", 6),
+            ("nai5-curated", 22),
+            ("nai-diffusion-5-full-cr", 22),
+        ):
+            with self.subTest(model=model):
+                GenerationRequest(model, "scene", "", character_prompts=["a"] * limit)
+                with self.assertRaisesRegex(ValueError, f"最多支持 {limit}"):
+                    GenerationRequest(model, "scene", "", character_prompts=["a"] * (limit + 1))
         for model in ("custom", "nai-diffusion-3"):
             with self.assertRaisesRegex(ValueError, "NAI"):
                 GenerationRequest(model, "scene", "", character_prompts=("girl",))

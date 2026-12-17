@@ -420,7 +420,9 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             response = await self.plugin.canvas_generate()
             self.assertEqual(response.status_code, 200)
             await self.finish()
-            self.plugin.translator.translate.assert_awaited_once_with("猫", start_model="backup")
+            self.plugin.translator.translate.assert_awaited_once_with(
+                "猫", start_model="backup", max_characters=6
+            )
             generated = self.plugin.router.generate.await_args.args[0]
             self.assertEqual(generated.prompt, "style4, translated cat")
             self.assertEqual(generated.negative_prompt, "bad4")
@@ -639,7 +641,7 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         missing = [item async for item in self.plugin.cmd_nai5(event, "猫 --角色 2")]
         self.assertIn("角色文本参考库中没有此 ID", str(missing))
         self.assertEqual(self.plugin.router.generate.await_count, 3)
-        self.plugin.translator.translate.assert_awaited_once_with("猫走在雨里")
+        self.plugin.translator.translate.assert_awaited_once_with("猫走在雨里", max_characters=22)
 
     async def test_apng_cover_management_and_chat_delivery(self):
         from astrbot.api.message_components import File

@@ -33,7 +33,9 @@ from .commands import generation_args, resolve_size
 from .gallery import library_page, render_gallery, save_preview, thumbnail
 from .llm_library import character_prompt, list_options, save_character
 from .models import (
+    CHARACTER_LIMITS,
     GENERATION_DEFAULTS,
+    MAX_CHARACTERS,
     GenerationRequest,
     Preset,
     SessionState,
@@ -1269,14 +1271,18 @@ class NaiSeriesPlugin(Star):
         if job.get("translate_characters") and self.translator.enabled:
             translation_args["characters"] = draft.character_prompts
         separate = draft.action == "generate" and bool(reference_types(draft.model))
-        if separate and native_available:
-            translation_args["character_options"] = True
+        limit = CHARACTER_LIMITS[model_family(draft.model)] if separate else MAX_CHARACTERS
+        if separate:
+            translation_args["max_characters"] = limit
+            if native_available:
+                translation_args["character_options"] = True
 
         translated = await self.translator.translate(prompt, **translation_args)
         positive, negative, roles = split_translated_prompt(
             translated,
             required_count=len(avatars) or len(translation_args.get("characters", ())),
             separate_characters=separate,
+            max_characters=limit,
         )
         if translated != prompt and positive == translated:
             positive = ", ".join(translated.splitlines())
@@ -1657,7 +1663,11 @@ class NaiSeriesPlugin(Star):
                 flags.get(key)
                 for key in ("ref", "img2img", "vision_reference_id", "character_prompts")
             ):
-                prompt, mentioned = qq_avatar_prompt(event, prompt)
+                prompt, mentioned = qq_avatar_prompt(
+                    event,
+                    prompt,
+                    max_characters=CHARACTER_LIMITS.get(model_family(model), MAX_CHARACTERS),
+                )
                 if mentioned:
                     if flags.get("raw") or not self.translator.enabled:
                         raise ValueError("头像参考需要启用支持图片的翻译模型并使用翻译")
@@ -2125,7 +2135,8 @@ class NaiSeriesPlugin(Star):
             "附图或引用图片后发送 /nai5 描述 --ref 角色＋风格\n"
             "多图参考可发 /nai5 描述 --参考 1 --ref 角色 2，也可指定 --ref 服装 3。图片按附图在前、引用图在后的顺序编号。\n"
             "--角色 后面 10 个字符以内查角色库，超过 10 个字符直接用作临时提示词。长 ID 请用 --角色ID。\n"
-            "临时角色可直接编号，例如 /nai5 花园喝茶 --角色1 蓝发女仆 --角色2 金发魔法师。最多 4 个，短描述也适用。\n"
+            "临时角色从 1 连续编号，例如 /nai5 花园喝茶 --角色1 蓝发女仆 --角色2 金发魔法师。短描述也适用。\n"
+            f"每张图的独立角色上限为 NAI 4.5 {CHARACTER_LIMITS['nai4']} 人、NAI 5 {CHARACTER_LIMITS['nai5']} 人。\n"
             "角色负面词和坐标仅原生站支持。例如 --角色1 金发女生 --负面1 glasses --坐标1 0.25,0.5。坐标范围 0–1。\n"
             "参考类型有角色、风格、角色＋风格。NAI 5 还支持服装。\n"
             "QQ 可在描述里 @ 用户，把头像分别用作角色外观参考。需要支持图片的翻译模型。\n"

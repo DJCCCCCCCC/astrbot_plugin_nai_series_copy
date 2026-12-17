@@ -25,7 +25,7 @@ class InlineRoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已提交", replies[0])
         await self.finish()
         plugin.translator.translate.assert_awaited_once_with(
-            "花园喝茶", characters=("蓝发女仆", "1.2::blonde hair::")
+            "花园喝茶", characters=("蓝发女仆", "1.2::blonde hair::"), max_characters=22
         )
         sent = plugin.router.generate.await_args.args[0]
         self.assertEqual(sent.prompt, "style5, garden, tea party")
@@ -148,7 +148,9 @@ class InlineRoleTests(unittest.IsolatedAsyncioTestCase):
             "--角色1 cat --角色3 dog",
             "--角色2 cat",
             "--角色0 cat",
-            "--角色1 a --角色2 b --角色3 c --角色4 d --角色5 e",
+            " ".join(f"--角色{i} cat" for i in range(1, 24)),
+            "--角色1 cat --负面01 dog",
+            "--角色1 cat --坐标10 0,0",
             '--角色 ""',
             "--角色1 “ ”",
             "--角色1 --raw",

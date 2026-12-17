@@ -2,7 +2,7 @@
 
 import re
 
-from .models import character_position
+from .models import MAX_CHARACTERS, character_position
 
 SIZE_PRESETS = {
     "竖图": (832, 1216),
@@ -69,16 +69,19 @@ def generation_args(text):
         elif len(flags["角色"]) > 10:
             flags["character_prompts"] = (flags.pop("角色"),)
     elif role_keys:
+        if len(role_keys) > MAX_CHARACTERS:
+            raise ValueError(f"临时角色最多 {MAX_CHARACTERS} 个")
         expected = [f"角色{i}" for i in range(1, len(role_keys) + 1)]
-        if len(role_keys) > 4 or sorted(role_keys) != expected:
-            raise ValueError("临时角色请从 --角色1 开始连续编号，最多 4 个")
+        if any(key not in flags for key in expected):
+            raise ValueError("临时角色请从 --角色1 开始连续编号")
         flags["character_prompts"] = tuple(flags.pop(key) for key in expected)
     count = 1 if "角色" in flags else len(flags.get("character_prompts", ()))
+    indices = {str(i + 1): i for i in range(count)}
     for key in list(flags):
         if key.startswith(("负面", "坐标")):
-            if key[2:] not in ("1", "2", "3", "4") or int(key[2:]) > count:
+            if key[2:] not in indices:
                 raise ValueError(f"--{key} 缺少对应角色，请先用 --角色 或 --角色1 等指定角色")
-            index = int(key[2:]) - 1
+            index = indices[key[2:]]
             value = flags.pop(key)
             if key.startswith("负面"):
                 flags.setdefault("character_negative_prompts", [""] * count)[index] = value

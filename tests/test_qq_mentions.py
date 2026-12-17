@@ -47,8 +47,23 @@ class MentionTests(unittest.IsolatedAsyncioTestCase):
                 qq_avatar_prompt(event([mention]), prompt)
         with self.assertRaisesRegex(ValueError, "无法识别"):
             qq_avatar_prompt(event([At(qq="abc", name="甲")]), "@甲(abc)")
-        with self.assertRaisesRegex(ValueError, "最多参考 4"):
-            qq_avatar_prompt(event([At(qq=str(10000 + n), name="甲") for n in range(5)]), "")
+
+    def test_model_limit_applies_to_distinct_users_and_keeps_double_digits(self):
+        for limit in (6, 22):
+            with self.subTest(limit=limit):
+                ids = tuple(str(10000 + n) for n in range(limit))
+                chain = [At(qq=i, name="甲") for i in ids]
+                text = " ".join(f"@甲({i})" for i in ids)
+                expected = " ".join(f"角色{n}" for n in range(1, limit + 1))
+                self.assertEqual(
+                    qq_avatar_prompt(event(chain), text, max_characters=limit), (expected, ids)
+                )
+                with self.assertRaisesRegex(ValueError, f"最多参考 {limit}"):
+                    qq_avatar_prompt(
+                        event([*chain, At(qq="34567", name="乙")]),
+                        text + " @乙(34567)",
+                        max_characters=limit,
+                    )
 
     async def test_fetch_normalizes_and_preserves_order(self):
         stream = io.BytesIO()
@@ -57,8 +72,8 @@ class MentionTests(unittest.IsolatedAsyncioTestCase):
             "astrbot_plugin_nai_series.references.download_image",
             new=AsyncMock(return_value=stream.getvalue()),
         ) as fetch:
-            images = await resolve_qq_avatars(("12345", "67890"))
-        self.assertEqual(len(images), 2)
+            images = await resolve_qq_avatars(("12345", "67890", "11111", "22222", "33333"))
+        self.assertEqual(len(images), 5)
         self.assertIn("nk=12345", fetch.await_args_list[0].args[0])
         self.assertIn("nk=67890", fetch.await_args_list[1].args[0])
         with Image.open(io.BytesIO(images[0])) as image:
@@ -75,3 +90,5 @@ class MentionTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("sensitive", str(error.exception))
         with self.assertRaisesRegex(ValueError, "请求无效"):
             await resolve_qq_avatars(("../../host",))
+        with self.assertRaisesRegex(ValueError, "请求无效"):
+            await resolve_qq_avatars(tuple(str(10000 + n) for n in range(23)))

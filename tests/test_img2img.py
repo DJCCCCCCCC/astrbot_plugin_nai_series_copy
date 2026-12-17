@@ -609,7 +609,7 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.precise_reference_strength, 2.5)
         self.assertTrue(request.precise_reference_image)
         self.assertFalse(request.image)
-        self.plugin.translator.translate.assert_awaited_once_with("穿外套的猫")
+        self.plugin.translator.translate.assert_awaited_once_with("穿外套的猫", max_characters=22)
         snapshot = self.plugin._state(event).last_request
         self.assertEqual(snapshot["precise_reference_image"], "")
         self.plugin.store.prune_jobs(float("inf"), set())
@@ -838,7 +838,7 @@ class PluginImg2ImgTests(unittest.IsolatedAsyncioTestCase):
             resolve.assert_awaited_once_with(("10001", "10002"))
             await self.finish()
             self.plugin.translator.translate.assert_awaited_once_with(
-                "角色1 与 角色2 打架", avatars=data
+                "角色1 与 角色2 打架", avatars=data, max_characters=22
             )
             sent = self.plugin.router.generate.await_args.args[0]
             self.assertEqual(sent.character_prompts, ("red hair, advancing", "blue hair, dodging"))

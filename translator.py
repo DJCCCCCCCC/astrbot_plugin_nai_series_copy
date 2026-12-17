@@ -10,7 +10,7 @@ from typing import NamedTuple
 import aiohttp
 from astrbot.api import logger
 
-from .models import character_position
+from .models import MAX_CHARACTERS, character_position
 from .providers import GenerationError, chat_content_parts, openai_response_objects, read_limited
 
 DEFAULT_TRANSLATOR_PROMPT = r"""You are NAI-Prompt-Compiler, a professional NovelAI Diffusion (V4 / V4.5 Full) prompt compiler.
@@ -198,7 +198,11 @@ class CharacterCaption(NamedTuple):
 
 
 def split_translated_prompt(
-    text: str, *, required_count: int = 0, separate_characters: bool = True
+    text: str,
+    *,
+    required_count: int = 0,
+    separate_characters: bool = True,
+    max_characters: int = MAX_CHARACTERS,
 ) -> tuple[str, str, tuple[CharacterCaption, ...]]:
     """Parse the scene, negative tags, and numbered character sections.
 
@@ -206,6 +210,7 @@ def split_translated_prompt(
         text: The translated tags, optionally with labeled sections.
         required_count: Number of explicit roles or avatars the translator must return.
         separate_characters: Whether the request supports independent role prompts.
+        max_characters: Highest character index supported by the selected image model.
 
     Returns:
         Scene tags, global negative tags and ordered character captions.
@@ -230,6 +235,7 @@ def split_translated_prompt(
     positive = []
     negative = []
     slots: dict[int, dict[str, str]] = {}
+    valid_numbers = {str(i) for i in range(1, max_characters + 1)}
     # A custom translator may label only the negative section.
     if "POSITIVE" not in labels and (preamble := sections[0].strip(" ,\r\n\t\\")):
         positive.append(preamble)
@@ -240,8 +246,11 @@ def split_translated_prompt(
         if label.startswith("CHAR"):
             number, _, field = label[4:].partition("_")
             number = number.strip().lstrip("0")
-            if number not in ("1", "2", "3", "4"):
-                raise ValueError("翻译结果的角色编号应为 1–4，未提交生图")
+            if number not in valid_numbers:
+                raise ValueError(
+                    f"翻译结果的角色编号应为 1–{max_characters}，"
+                    f"当前模型最多支持 {max_characters} 个独立角色，未提交生图"
+                )
             fields = slots.setdefault(int(number), {})
             if field == "NEG":
                 field = "UC"
@@ -261,7 +270,7 @@ def split_translated_prompt(
     if sorted(slots) != list(range(1, count + 1)) or any(
         not fields.get("") for fields in slots.values()
     ):
-        raise ValueError("翻译结果未能按编号分别描述每个角色（最多 4 个），未提交生图")
+        raise ValueError("翻译结果未能从 CHAR1 开始连续编号并分别描述每个角色，未提交生图")
     characters = []
     for index in range(1, count + 1):
         fields = slots[index]
@@ -370,6 +379,7 @@ class PromptTranslator:
         characters: tuple[str, ...] = (),
         scene_reference: bool = False,
         character_options: bool = False,
+        max_characters: int = 0,
     ) -> str:
         if scene_reference and (image is None or avatars):
             raise ValueError("场景参考需要单张场景图且不能同时使用头像; 未发起付费生图")
@@ -460,10 +470,15 @@ class PromptTranslator:
                 "NovelAI tags in its own block. Preserve indices, English tags and weights. "
                 "Do not copy role descriptions into POSITIVE or invent additional characters."
             )
+        if max_characters and not (avatars or characters):
+            system_suffix += (
+                "\n\nFor multiple distinct main characters, return one nonempty block per role. "
+                f"Number them consecutively from CHAR1: up to CHAR{max_characters}: at most. "
+                "Only describe requested roles. Keep other crowd members in POSITIVE."
+            )
         if character_options:
             system_suffix += (
-                "\n\nCHARACTER OPTIONS: For two to four distinct main characters, return one "
-                "nonempty CHAR1:, CHAR2:, etc. block per character. Keep shared scene tags "
+                "\n\nCHARACTER OPTIONS: Keep shared scene tags "
                 "in POSITIVE and common negative tags in UNDESIRED. After each CHARn block "
                 "you may add CHARn_UC: for tags to avoid only on that character, e.g. traits "
                 "that belong to the others. For specified placement use CHARn_POS: x, y with "
@@ -472,6 +487,8 @@ class PromptTranslator:
                 "fields. Replace n with the matching number. Example for the left role:\n"
                 "CHAR1: girl, blonde hair\nCHAR1_UC: green hair, glasses\nCHAR1_POS: 0.25, 0.5"
             )
+        # Allow space for per-role tags, negative tags and centers in larger groups.
+        role_count = len(avatars) or len(characters) or max_characters
         payload = {
             "model": self.model,
             "messages": [
@@ -479,7 +496,7 @@ class PromptTranslator:
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0.1,
-            "max_tokens": 1500,
+            "max_tokens": max(1500, 512 + 128 * role_count),
             "stream": self.use_stream,
         }
         if start_model:

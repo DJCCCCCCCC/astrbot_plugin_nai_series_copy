@@ -14,7 +14,13 @@ from astrbot.core.utils.media_utils import file_uri_to_path
 from PIL import Image as PILImage
 from PIL import ImageOps
 
-from .models import GENERATION_MAX_PIXELS, GENERATION_MAX_SIDE, GENERATION_SIZE_STEP, model_family
+from .models import (
+    GENERATION_MAX_PIXELS,
+    GENERATION_MAX_SIDE,
+    GENERATION_SIZE_STEP,
+    MAX_CHARACTERS,
+    model_family,
+)
 from .providers import GenerationError, _validate_image, download_image
 
 LIMIT = 24 * 1024 * 1024
@@ -261,12 +267,13 @@ async def _expand(event, scanned, strict=False, *, file_suffixes=()):
     return result
 
 
-def qq_avatar_prompt(event, prompt):
+def qq_avatar_prompt(event, prompt, *, max_characters=MAX_CHARACTERS):
     """Bind current QQ mentions to ordered visual roles.
 
     Args:
         event: The current AstrBot event.
         prompt: The parsed command prompt.
+        max_characters: Maximum number of distinct users for the selected image model.
 
     Returns:
         The prompt with mentions replaced by role labels and the ordered QQ IDs.
@@ -291,8 +298,8 @@ def qq_avatar_prompt(event, prompt):
             raise ValueError("无法识别被提及的 QQ 用户，未提交生图")
         if identifier not in identifiers:
             identifiers.append(identifier)
-        if len(identifiers) > 4:
-            raise ValueError("每次最多参考 4 个 QQ 用户头像，未提交生图")
+        if len(identifiers) > max_characters:
+            raise ValueError(f"当前模型最多参考 {max_characters} 个 QQ 用户头像，未提交生图")
         token = re.sub(r"\s+", " ", f"@{item.name or ''}({identifier})")
         if token not in tokens:
             tokens[token] = [identifiers.index(identifier) + 1, 0]
@@ -321,15 +328,21 @@ async def resolve_qq_avatars(ids):
     Raises:
         ValueError: An avatar could not be obtained or validated.
     """
-    if len(ids) > 4 or any(not re.fullmatch(r"[0-9]{5,12}", str(i), re.ASCII) for i in ids):
+    if len(ids) > MAX_CHARACTERS or any(
+        not re.fullmatch(r"[0-9]{5,12}", str(i), re.ASCII) for i in ids
+    ):
         raise ValueError("QQ 头像请求无效，未提交生图")
 
+    # Bound simultaneous downloads and image decodes even for a full group.
+    semaphore = asyncio.Semaphore(4)
+
     async def fetch(identifier):
-        raw = await download_image(
-            f"https://q1.qlogo.cn/g?b=qq&nk={identifier}&s=640",
-            aiohttp.ClientTimeout(total=15),
-        )
-        return await asyncio.to_thread(normalize_image, raw, max_side=512)
+        async with semaphore:
+            raw = await download_image(
+                f"https://q1.qlogo.cn/g?b=qq&nk={identifier}&s=640",
+                aiohttp.ClientTimeout(total=15),
+            )
+            return await asyncio.to_thread(normalize_image, raw, max_side=512)
 
     results = await asyncio.gather(
         *(fetch(identifier) for identifier in ids), return_exceptions=True
